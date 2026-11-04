@@ -310,6 +310,10 @@ func (s *ChainService) restartPermanentReq(state *peerState, key peerKey,
 
 // ConnectedCount returns the number of currently connected peers.
 func (s *ChainService) ConnectedCount() int32 {
+	if s.blockDN != nil {
+		return 0
+	}
+
 	replyChan := make(chan int32)
 
 	select {
@@ -325,6 +329,10 @@ func (s *ChainService) ConnectedCount() int32 {
 // imemdiately, and new peers as they connect.
 func (s *ChainService) ConnectedPeers() (<-chan querysyncwm.Peer, func(),
 	error) {
+
+	if s.blockDN != nil {
+		return nil, nil, ErrP2PDisabled
+	}
 
 	replyChan := make(chan subConnPeersReply, 1)
 
@@ -357,6 +365,10 @@ func (s *ChainService) OutboundGroupCount(key string) int {
 // AddedNodeInfo returns an array of btcjson.GetAddedNodeInfoResult structures
 // describing the persistent (added) nodes.
 func (s *ChainService) AddedNodeInfo() []*ServerPeer {
+	if s.blockDN != nil {
+		return nil
+	}
+
 	replyChan := make(chan []*ServerPeer)
 
 	select {
@@ -369,6 +381,10 @@ func (s *ChainService) AddedNodeInfo() []*ServerPeer {
 
 // Peers returns an array of all connected peers.
 func (s *ChainService) Peers() []*ServerPeer {
+	if s.blockDN != nil {
+		return nil
+	}
+
 	replyChan := make(chan []*ServerPeer)
 
 	select {
@@ -397,6 +413,10 @@ func (s *ChainService) eligiblePeers() []querysyncwm.Peer {
 // still in their handshake as well. A permanent peer is reconnected. An error
 // message will be returned if the peer was not found.
 func (s *ChainService) DisconnectNodeByAddr(addr string) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	key := s.lookupKey(addr)
 
 	return s.disconnectNode(func(sp *ServerPeer) bool {
@@ -416,6 +436,10 @@ func (s *ChainService) DisconnectNodeByID(id int32) error {
 // disconnectNode hands a disconnection to the peer handler and returns its
 // reply.
 func (s *ChainService) disconnectNode(cmp func(*ServerPeer) bool) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	reply := make(chan error, 1)
 
 	select {
@@ -450,6 +474,10 @@ func (s *ChainService) lookupKey(addr string) peerKey {
 // same string it was added with. An error will be returned if the peer was
 // not found.
 func (s *ChainService) RemoveNodeByAddr(addr string) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	netAddr, err := s.addrStringToNetAddr(addr)
 	if err != nil {
 		return err
@@ -468,6 +496,10 @@ func (s *ChainService) RemoveNodeByID(id int32) error {
 
 // removeNode hands a removal to the peer handler and returns its reply.
 func (s *ChainService) removeNode(msg removeNodeMsg) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	msg.reply = make(chan error, 1)
 
 	select {
@@ -490,6 +522,10 @@ func (s *ChainService) removeNode(msg removeNodeMsg) error {
 // one-off peer can be made permanent: it keeps its current connection, and
 // is reconnected like any permanent peer once that connection is lost.
 func (s *ChainService) ConnectNode(addr string, permanent bool) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	netAddr, err := s.addrStringToNetAddr(addr)
 	if err != nil {
 		return err
@@ -526,6 +562,10 @@ func (s *ChainService) connectNode(msg connectNodeMsg) error {
 // ForAllPeers method doesn't return anything as the closure passed to it
 // doesn't return anything.
 func (s *ChainService) ForAllPeers(closure func(sp *ServerPeer)) {
+	if s.blockDN != nil {
+		return
+	}
+
 	select {
 	case s.query <- forAllPeersMsg{closure: closure}:
 	case <-s.quit:

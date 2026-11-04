@@ -52,7 +52,7 @@ func (s *Store) writeFilterHeaders(
 			tipHeight, msgs[0].PrevFilterHeader)
 	}
 
-	batch, lastHeader, stopHash, err := deriveFilterHeaders(msgs)
+	batch, stopHash, err := deriveFilterHeaders(msgs)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -78,6 +78,64 @@ func (s *Store) writeFilterHeaders(
 		batch[i].Height = startHeight + uint32(i)
 	}
 
+	return s.writeBoundFilterHeaders(store, batch, blocks, *tip, tipHeight)
+}
+
+// CommitFilterHeaders appends validated, precomputed filter headers, such as
+// those downloaded over HTTP. Each entry must extend the durable filter tip
+// and match the block at its height. The caller serializes this command with
+// all other store operations.
+func (s *Store) CommitFilterHeaders(batch []headerfs.FilterHeader) error {
+	if err := s.resumePendingRollback(); err != nil {
+		return err
+	}
+	if err := s.reconcileFilterTip(); err != nil {
+		return err
+	}
+	if len(batch) == 0 {
+		return errors.New("empty filter header batch")
+	}
+
+	store := s.host.FilterHeaders()
+	tip, tipHeight, err := store.ChainTip()
+	if err != nil {
+		return err
+	}
+
+	stopHash := batch[len(batch)-1].HeaderHash
+	blocks, startHeight, err := s.host.BlockHeaders().FetchHeaderAncestors(
+		uint32(len(batch)-1), &stopHash,
+	)
+	if err != nil {
+		return err
+	}
+	if startHeight != tipHeight+1 || len(blocks) != len(batch) {
+		return errors.New("filter header batch does not extend tip")
+	}
+	for i, entry := range batch {
+		if entry.Height != startHeight+uint32(i) ||
+			entry.HeaderHash != blocks[i].BlockHash() {
+
+			return fmt.Errorf("filter header block mismatch at "+
+				"height %d", entry.Height)
+		}
+	}
+
+	_, _, err = s.writeBoundFilterHeaders(
+		store, batch, blocks, *tip, tipHeight,
+	)
+	return err
+}
+
+// writeBoundFilterHeaders writes a batch whose entries are already bound to
+// their blocks and publishes the durable prefix.
+func (s *Store) writeBoundFilterHeaders(store headerfs.FilterHeaderStore,
+	batch []headerfs.FilterHeader, blocks []wire.BlockHeader,
+	prevTip chainhash.Hash, prevHeight uint32) (*chainhash.Hash, uint32,
+	error) {
+
+	startHeight := batch[0].Height
+	lastHeader := batch[len(batch)-1].FilterHash
 	lastHeight := startHeight + uint32(len(batch)) - 1
 	log.Debugf("Writing filter headers up to height=%v, hash=%v, "+
 		"new_tip=%v", lastHeight, blocks[len(batch)-1].BlockHash(),
@@ -88,8 +146,10 @@ func (s *Store) writeFilterHeaders(
 	committed := len(batch)
 	writeErr := store.WriteHeaders(batch...)
 	if writeErr != nil {
+		var err error
 		committed, err = verifyFilterWrite(
-			store, batch, *tip, tipHeight, startHeight, lastHeight,
+			store, batch, prevTip, prevHeight, startHeight,
+			lastHeight,
 		)
 		if err != nil {
 			return nil, 0, errors.Join(writeErr, err)
@@ -106,9 +166,9 @@ func (s *Store) writeFilterHeaders(
 
 // deriveFilterHeaders computes each filter header from its filter hash and the
 // previous header, as defined by BIP 157. It returns the headers, with only the
-// filter hash filled in, along with the last header and the last stop hash.
+// filter hash filled in, along with the last stop hash.
 func deriveFilterHeaders(msgs []*wire.MsgCFHeaders) ([]headerfs.FilterHeader,
-	chainhash.Hash, chainhash.Hash, error) {
+	chainhash.Hash, error) {
 
 	total := 0
 	for _, msg := range msgs {
@@ -122,7 +182,7 @@ func deriveFilterHeaders(msgs []*wire.MsgCFHeaders) ([]headerfs.FilterHeader,
 	)
 	for i, msg := range msgs {
 		if msg.PrevFilterHeader != last {
-			return nil, last, stopHash, fmt.Errorf("attempt to "+
+			return nil, stopHash, fmt.Errorf("attempt to "+
 				"batch disconnected cfheaders at "+
 				"msg_index=%d, prev=%v, want=%v", i,
 				msg.PrevFilterHeader, last)
@@ -141,7 +201,7 @@ func deriveFilterHeaders(msgs []*wire.MsgCFHeaders) ([]headerfs.FilterHeader,
 		}
 	}
 
-	return batch, last, stopHash, nil
+	return batch, stopHash, nil
 }
 
 // verifyFilterWrite reads the store after a failed write and returns how many

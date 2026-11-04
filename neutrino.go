@@ -607,6 +607,9 @@ func (sp *ServerPeer) OnWrite(_ *peer.Peer, bytesWritten int, msg wire.Message, 
 
 // Config is a struct detailing the configuration of the chain service.
 type Config struct {
+	// BlockDN selects HTTP-only synchronization instead of Bitcoin P2P.
+	BlockDN *BlockDNConfig
+
 	// DataDir is the directory that neutrino will store all header
 	// information within.
 	DataDir string
@@ -777,6 +780,7 @@ type ChainService struct { // nolint:maligned
 	persistToDisk    bool
 
 	headersImport *HeadersImportConfig
+	blockDN       *blockDNSync
 
 	FilterCache *lru.Cache[FilterCacheKey, *CacheableFilter]
 	BlockCache  *lru.Cache[wire.InvVect, *CacheableBlock]
@@ -848,6 +852,20 @@ func NewChainService(cfg Config) (*ChainService, error) {
 			"or cfg.SQLConfig must be set")
 	}
 
+	if cfg.BlockDN != nil {
+		if len(cfg.ConnectPeers) != 0 || len(cfg.AddPeers) != 0 ||
+			cfg.HeadersImport != nil {
+
+			return nil, errors.New(
+				"block-dn mode cannot be combined " +
+					"with peers or HeadersImport",
+			)
+		}
+		if _, err := newBlockDNSync(nil, cfg.BlockDN); err != nil {
+			return nil, err
+		}
+	}
+
 	// Use the default broadcast timeout if one isn't provided.
 	if cfg.BroadcastTimeout == 0 {
 		cfg.BroadcastTimeout = pushtx.DefaultBroadcastTimeout
@@ -904,14 +922,16 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		broadcastTimeout:  cfg.BroadcastTimeout,
 		headersImport:     cfg.HeadersImport,
 	}
-	s.workManager = querysyncwm.NewWorkManager(&querysyncwm.Config{
-		ConnectedPeers:     s.ConnectedPeers,
-		Peers:              s.eligiblePeers,
-		OnPeerUnresponsive: s.onPeerUnresponsive,
-		Ranking:            querysyncwm.NewPeerRanking(),
-		SchedulerTrace:     cfg.QuerySchedulerTrace,
-		SchedulerEvents:    cfg.QuerySchedulerEvents,
-	})
+	if cfg.BlockDN == nil {
+		s.workManager = querysyncwm.NewWorkManager(&querysyncwm.Config{
+			ConnectedPeers:     s.ConnectedPeers,
+			Peers:              s.eligiblePeers,
+			OnPeerUnresponsive: s.onPeerUnresponsive,
+			Ranking:            querysyncwm.NewPeerRanking(),
+			SchedulerTrace:     cfg.QuerySchedulerTrace,
+			SchedulerEvents:    cfg.QuerySchedulerEvents,
+		})
+	}
 
 	var err error
 
@@ -1023,6 +1043,137 @@ func NewChainService(cfg Config) (*ChainService, error) {
 			"tip: %w", err)
 	}
 
+	if cfg.BlockDN == nil {
+		if err := s.initP2P(); err != nil {
+			return nil, err
+		}
+	} else {
+		s.blockDN, err = newBlockDNSync(&s, cfg.BlockDN)
+		if err != nil {
+			return nil, err
+		}
+		s.blockSubscriptionMgr = blockntfns.NewSubscriptionManager(
+			s.blockDN,
+		)
+	}
+
+	s.utxoScanner = NewUtxoScanner(&UtxoScannerConfig{
+		BestSnapshot: s.BestBlock,
+		GetBlockHash: s.GetBlockHash,
+		GetBlock:     s.GetBlock,
+		BlockFilterMatches: func(ro *rescanOptions,
+			blockHash *chainhash.Hash) (bool, error) {
+
+			matches, _, err := blockFilterMatches(
+				&RescanChainSource{&s}, ro, blockHash,
+			)
+
+			return matches, err
+		},
+	})
+
+	s.broadcaster = pushtx.NewBroadcaster(&pushtx.Config{
+		Broadcast: func(tx *wire.MsgTx) error {
+			if s.blockDN != nil {
+				if s.blockDN.cfg.Broadcast == nil {
+					return ErrBlockDNReadOnly
+				}
+				ctx, cancel := context.WithTimeout(
+					s.blockDN.ctx, s.broadcastTimeout,
+				)
+				defer cancel()
+				return s.blockDN.cfg.Broadcast(ctx, tx)
+			}
+			return s.sendTransaction(tx)
+		},
+		SubscribeBlocks: func() (*blockntfns.Subscription, error) {
+			return s.blockSubscriptionMgr.NewSubscription(0)
+		},
+		RebroadcastInterval: pushtx.DefaultRebroadcastInterval,
+	})
+
+	if s.sqlBackend != nil {
+		s.banStore, err = banman.NewSQLStore(s.sqlBackend.BanTxer)
+	} else {
+		s.banStore, err = banman.NewStore(cfg.Database)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("unable to initialize ban store: %v",
+			err)
+	}
+
+	if s.blockDN != nil {
+		return &s, nil
+	}
+
+	// Start up persistent peers.
+	permanentPeers := cfg.ConnectPeers
+	if len(permanentPeers) == 0 {
+		permanentPeers = cfg.AddPeers
+	}
+
+	for _, addr := range permanentPeers {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+
+			// Since netwok access might not be established yet, we
+			// loop until we are able to look up the permanent
+			// peer.
+			var tcpAddr net.Addr
+			for {
+				// The lookup goes through the caller's
+				// resolver, which can be slow (Tor, say),
+				// and this goroutine is one Stop waits on.
+				var err error
+				tcpAddr, err = untilQuit(
+					s.quit, func() (net.Addr, error) {
+						return s.addrStringToNetAddr(
+							addr,
+						)
+					}, nil,
+				)
+				if errors.Is(err, ErrShuttingDown) {
+					return
+				}
+				if err != nil {
+					log.Warnf("Unable to look up "+
+						"configured peer %v, "+
+						"retrying in %v: %v", addr,
+						ConnectionRetryInterval, err)
+
+					retry := time.After(
+						ConnectionRetryInterval,
+					)
+					select {
+					case <-retry:
+					case <-s.quit:
+						return
+					}
+					continue
+				}
+
+				break
+			}
+
+			// The only error is a peer given twice, which is
+			// already being connected to.
+			err := s.connectNode(connectNodeMsg{
+				addr:      tcpAddr,
+				permanent: true,
+			})
+			if err != nil {
+				log.Warnf("Configured peer %v (%v) not added "+
+					"again: %v", addr, tcpAddr, err)
+			}
+		}()
+	}
+
+	return &s, nil
+}
+
+// initP2P creates the block and connection managers for Bitcoin P2P mode.
+func (s *ChainService) initP2P() error {
 	bm, err := newBlockManager(&blockManagerCfg{
 		ChainParams:      s.chainParams,
 		BlockHeaders:     s.BlockHeaders,
@@ -1037,7 +1188,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		Broadcaster:      s.workManager,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	s.blockManager = bm
 	s.blockSubscriptionMgr = blockntfns.NewSubscriptionManager(s.blockManager)
@@ -1140,9 +1291,9 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		RetryDuration:  ConnectionRetryInterval,
 		TargetOutbound: uint32(TargetOutbound),
 		OnConnection:   s.outboundPeerConnected,
-		Dial:           s.dialPeer(dialUntilQuit(dialer, s.quit)),
+		Dial:           s.dialPeer(dialUntilQuit(s.dialer, s.quit)),
 	}
-	if len(cfg.ConnectPeers) == 0 {
+	if !s.connectOnly {
 		cmgrCfg.GetNewAddress = newAddressFunc
 	}
 
@@ -1152,111 +1303,19 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	}
 	cmgr, err := connmgr.New(cmgrCfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	s.connManager = cmgr
-
-	s.utxoScanner = NewUtxoScanner(&UtxoScannerConfig{
-		BestSnapshot: s.BestBlock,
-		GetBlockHash: s.GetBlockHash,
-		GetBlock:     s.GetBlock,
-		BlockFilterMatches: func(ro *rescanOptions,
-			blockHash *chainhash.Hash) (bool, error) {
-
-			matches, _, err := blockFilterMatches(
-				&RescanChainSource{&s}, ro, blockHash,
-			)
-
-			return matches, err
-		},
-	})
-
-	s.broadcaster = pushtx.NewBroadcaster(&pushtx.Config{
-		Broadcast: func(tx *wire.MsgTx) error {
-			return s.sendTransaction(tx)
-		},
-		SubscribeBlocks: func() (*blockntfns.Subscription, error) {
-			return s.blockSubscriptionMgr.NewSubscription(0)
-		},
-		RebroadcastInterval: pushtx.DefaultRebroadcastInterval,
-	})
-
-	if s.sqlBackend != nil {
-		s.banStore, err = banman.NewSQLStore(s.sqlBackend.BanTxer)
-	} else {
-		s.banStore, err = banman.NewStore(cfg.Database)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("unable to initialize ban store: %v", err)
-	}
-
-	// Start up persistent peers.
-	permanentPeers := cfg.ConnectPeers
-	if len(permanentPeers) == 0 {
-		permanentPeers = cfg.AddPeers
-	}
-
-	for _, addr := range permanentPeers {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-
-			// Since netwok access might not be established yet, we
-			// loop until we are able to look up the permanent
-			// peer.
-			var tcpAddr net.Addr
-			for {
-				// The lookup goes through the caller's
-				// resolver, which can be slow (Tor, say),
-				// and this goroutine is one Stop waits on.
-				var err error
-				tcpAddr, err = untilQuit(
-					s.quit, func() (net.Addr, error) {
-						return s.addrStringToNetAddr(
-							addr,
-						)
-					}, nil,
-				)
-				if errors.Is(err, ErrShuttingDown) {
-					return
-				}
-				if err != nil {
-					log.Warnf("Unable to look up "+
-						"configured peer %v, "+
-						"retrying in %v: %v", addr,
-						ConnectionRetryInterval, err)
-
-					select {
-					// Try again in 5 seconds.
-					case <-time.After(ConnectionRetryInterval):
-					case <-s.quit:
-						return
-					}
-					continue
-				}
-
-				break
-			}
-
-			// The only error is a peer given twice, which is
-			// already being connected to.
-			err := s.connectNode(connectNodeMsg{
-				addr:      tcpAddr,
-				permanent: true,
-			})
-			if err != nil {
-				log.Warnf("Configured peer %v (%v) not added "+
-					"again: %v", addr, tcpAddr, err)
-			}
-		}()
-	}
-
-	return &s, nil
+	return nil
 }
 
 // BestBlock retrieves the most recent block's height and hash where we
 // have both the header and filter header ready.
 func (s *ChainService) BestBlock() (*headerfs.BlockStamp, error) {
+	if s.blockDN != nil {
+		s.blockDN.mu.RLock()
+		defer s.blockDN.mu.RUnlock()
+	}
 	bestHeader, bestHeight, err := s.BlockHeaders.ChainTip()
 	if err != nil {
 		return nil, err
@@ -1354,6 +1413,10 @@ func (s *ChainService) onPeerUnresponsive(peer querysyncwm.Peer) {
 
 // DisconnectPeer disconnects a peer without recording a ban.
 func (s *ChainService) DisconnectPeer(addr string) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	if sp := s.PeerByAddr(addr); sp != nil {
 		sp.Disconnect()
 	}
@@ -1365,6 +1428,9 @@ func (s *ChainService) DisconnectPeer(addr string) error {
 // peer's IP address, so multiple localhost or NAT-shared peers are not grouped
 // together.
 func (s *ChainService) QuarantinePeer(addr string, duration time.Duration) {
+	if s.blockDN != nil {
+		return
+	}
 	until := time.Now().Add(duration)
 	log.Warnf("Quarantining peer %v until %s", addr,
 		until.Format(time.RFC3339))
@@ -1434,6 +1500,10 @@ func (q *peerQuarantine) active(addr string, now time.Time) bool {
 
 // UnbanPeer connects and unbans a previously banned peer.
 func (s *ChainService) UnbanPeer(addr string, parmanent bool) error {
+	if s.blockDN != nil {
+		return ErrP2PDisabled
+	}
+
 	log.Infof("UnBanning peer %v", addr)
 
 	key, err := banman.ParseAddr(addr)
@@ -1488,6 +1558,12 @@ func (s *ChainService) IsBanned(addr string) bool {
 
 // AddPeer adds a new peer that has already been connected to the server.
 func (s *ChainService) AddPeer(sp *ServerPeer) {
+	if s.blockDN != nil {
+		if sp != nil {
+			sp.Disconnect()
+		}
+		return
+	}
 	select {
 	case s.newPeers <- sp:
 	case <-s.quit:
@@ -1903,6 +1979,9 @@ func dropPeer(state *peerState, sp *ServerPeer) {
 // transaction broadcast through this method will be rebroadcast upon every
 // change of the tip of the chain.
 func (s *ChainService) SendTransaction(tx *wire.MsgTx) error {
+	if s.blockDN != nil && s.blockDN.cfg.Broadcast == nil {
+		return ErrBlockDNReadOnly
+	}
 	// TODO(roasbeef): pipe through querying interface
 	return s.broadcaster.Broadcast(tx)
 }
@@ -2224,6 +2303,9 @@ func (s *ChainService) peerDoneHandler(sp *ServerPeer) {
 // selection has access to the latest block heights for each peer.
 func (s *ChainService) UpdatePeerHeights(latestBlkHash *chainhash.Hash,
 	latestHeight int32, updateSource *ServerPeer) {
+	if s.blockDN != nil {
+		return
+	}
 
 	select {
 	case s.peerHeightsUpdate <- updatePeerHeightsMsg{
@@ -2246,6 +2328,10 @@ func (s *ChainService) Start(ctx context.Context) error {
 	// Already started?
 	if atomic.AddInt32(&s.started, 1) != 1 {
 		return nil
+	}
+
+	if s.blockDN != nil {
+		return s.startBlockDN(ctx)
 	}
 
 	// Import headers if configured.
@@ -2319,6 +2405,10 @@ func (s *ChainService) Stop() error {
 		return nil
 	}
 
+	if s.blockDN != nil {
+		return s.stopBlockDN()
+	}
+
 	var returnErr error
 	storeJoined := true
 	s.connManager.Stop()
@@ -2373,6 +2463,10 @@ func (s *ChainService) Stop() error {
 // IsCurrent lets the caller know whether the chain service's block manager
 // thinks its view of the network is current.
 func (s *ChainService) IsCurrent() bool {
+	if s.blockDN != nil {
+		status, _ := s.BlockDNStatus()
+		return status.Current
+	}
 	return s.blockManager.IsFullySynced()
 }
 
@@ -2380,6 +2474,10 @@ func (s *ChainService) IsCurrent() bool {
 // table, if connected to that peer address. The address is matched the way
 // ConnectNode resolves it.
 func (s *ChainService) PeerByAddr(addr string) *ServerPeer {
+	if s.blockDN != nil {
+		return nil
+	}
+
 	key := s.lookupKey(addr)
 	for _, peer := range s.Peers() {
 		if peer.key() == key {
