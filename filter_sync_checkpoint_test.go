@@ -234,8 +234,7 @@ func TestCheckpointedFetchReorgDuringQuery(t *testing.T) {
 		return errChan
 	}
 
-	bm.wg.Add(1)
-	go bm.blockHandler()
+	bm.startBlockHandler()
 	t.Cleanup(func() { require.NoError(t, bm.Stop()) })
 
 	err = fetchCheckpointedAtTip(bm.cfSync, headers.checkpoints, cfStore)
@@ -399,8 +398,7 @@ func testUncheckpointedFetchWrongStoreTip(t *testing.T, storeWrong bool) {
 			}
 		}
 	}()
-	bm.wg.Add(1)
-	go bm.blockHandler()
+	bm.startBlockHandler()
 	t.Cleanup(func() { require.NoError(t, bm.Stop()) })
 
 	err = bm.cfSync.getUncheckpointedCFHeaders(wire.GCSFilterRegular)
