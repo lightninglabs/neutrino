@@ -88,42 +88,58 @@ func TestProgressFollowsWatchlist(t *testing.T) {
 }
 
 // TestRebuildWatchlistAfterSpend checks that the watchlist rebuilt after a
-// request finishes carries the scripts of the requests still outstanding.
+// spend carries every script still watched for each remaining outpoint. The
+// surviving outpoint watches two scripts, so a rebuild that kept only one of
+// them would be caught.
 func TestRebuildWatchlistAfterSpend(t *testing.T) {
 	t.Parallel()
 
 	reporter := newBatchSpendReporter()
-	outpoint := wire.OutPoint{}
-	other := wire.OutPoint{Index: 1}
+	spent := wire.OutPoint{}
+	kept := wire.OutPoint{Index: 1}
 	scriptA := []byte{0x51}
 	scriptB := []byte{0x52}
 
-	reqA, _ := newReporterRequest(&InputWithScript{
-		OutPoint: outpoint, PkScript: scriptA,
+	reqSpent, _ := newReporterRequest(&InputWithScript{
+		OutPoint: spent, PkScript: scriptA,
 	})
-	reqB, _ := newReporterRequest(&InputWithScript{
-		OutPoint: outpoint, PkScript: scriptB,
+	reqKeptA, _ := newReporterRequest(&InputWithScript{
+		OutPoint: kept, PkScript: scriptA,
 	})
-	reqOther, _ := newReporterRequest(&InputWithScript{
-		OutPoint: other, PkScript: scriptA,
+	reqKeptB, _ := newReporterRequest(&InputWithScript{
+		OutPoint: kept, PkScript: scriptB,
 	})
 
-	reporter.addNewRequests([]*GetUtxoRequest{reqA, reqB, reqOther})
+	reporter.addNewRequests([]*GetUtxoRequest{
+		reqSpent, reqKeptA, reqKeptB,
+	})
 
 	block := &wire.MsgBlock{
 		Transactions: []*wire.MsgTx{{
 			TxIn: []*wire.TxIn{{
-				PreviousOutPoint: outpoint,
+				PreviousOutPoint: spent,
 			}},
 		}},
 	}
 
 	reporter.ProcessBlock(block, nil, 100)
 
-	// The spent outpoint is gone, and only the other outpoint's script
-	// remains in the watchlist.
-	require.Len(t, reporter.outpoints, 1)
-	require.Len(t, reporter.filterEntries, 1)
+	// The spent outpoint is gone, and the surviving outpoint keeps
+	// both of its scripts.
+	_, remains := reporter.outpoints[spent]
+	require.False(t, remains)
+
+	entries, ok := reporter.outpoints[kept]
+	require.True(t, ok)
+	require.Len(t, entries, 2)
+	require.Contains(t, entries, scriptA)
+	require.Contains(t, entries, scriptB)
+
+	// The rebuilt filter list carries both, so a block matching either
+	// one is still fetched.
+	require.Len(t, reporter.filterEntries, 2)
+	require.Contains(t, reporter.filterEntries, scriptA)
+	require.Contains(t, reporter.filterEntries, scriptB)
 }
 
 // TestLateRequestIsDeferredToNextBatch checks that a request whose birth

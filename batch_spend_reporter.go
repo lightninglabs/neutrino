@@ -66,17 +66,12 @@ func (b *batchSpendReporter) NotifyProgress(blockHeight uint32) {
 func (b *batchSpendReporter) NotifyProgressForWatchlist(
 	watchlist [][]byte, blockHeight uint32) {
 
-	entries := make(map[string]struct{}, len(watchlist))
-	for _, entry := range watchlist {
-		entries[string(entry)] = struct{}{}
-	}
-
 	for _, requests := range b.requests {
 		for _, r := range requests {
 			if r.onProgress == nil {
 				continue
 			}
-			if _, ok := entries[string(r.Input.PkScript)]; !ok {
+			if !containsScript(watchlist, r.Input.PkScript) {
 				continue
 			}
 
