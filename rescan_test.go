@@ -2,6 +2,8 @@ package neutrino
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"reflect"
 	"runtime/pprof"
@@ -260,7 +262,7 @@ func (c *mockChainSource) GetFilterHeaderByHeight(
 
 	filterHeader, ok := c.filterHeadersByHeight[height]
 	if !ok {
-		return nil, errors.New("filter header not found")
+		return nil, io.EOF
 	}
 	return filterHeader, nil
 }
@@ -665,4 +667,93 @@ func TestRescanRetryBlocksAfterCatchingUp(t *testing.T) {
 	ctx.recvBlockConnected(block2)
 	ctx.assertFilterQueried(block3.Hash)
 	ctx.recvBlockConnected(block3)
+}
+
+// TestRescanRetriesSubscriptionAfterReorg reproduces the two failed header
+// reads: a queued connect after rollback, then an EOF registering the backlog.
+func TestRescanRetriesSubscriptionAfterReorg(t *testing.T) {
+	ctx := newRescanTestContext(t, 3)
+	ctx.start(true)
+	t.Cleanup(ctx.stop)
+
+	failed := make(chan uint32, 1)
+	subscribed := make(chan uint32, 1)
+	var attempts int
+	ctx.chain.overrideSubscribe(func(height uint32) (
+		*blockntfns.Subscription, error) {
+
+		attempts++
+		if attempts == 1 {
+			failed <- height
+			return nil, fmt.Errorf("unable to retrieve backlog: %w",
+				io.EOF)
+		}
+
+		subscribed <- height
+		return &blockntfns.Subscription{
+			Notifications: ctx.chain.ntfnChan,
+			Cancel:        func() {},
+		}, nil
+	})
+
+	stale, err := ctx.chain.GetBlockHeaderByHeight(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork := ctx.chain.rollback(true)
+	select {
+	case block := <-ctx.blocksDisconnected:
+		if block.Hash != stale.BlockHash() {
+			t.Fatalf("disconnected unexpected block %v", block.Hash)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("did not receive the reorg disconnect")
+	}
+
+	// The filter header for this queued connect was removed by rollback.
+	select {
+	case ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(*stale, 2):
+	case <-time.After(time.Second):
+		t.Fatal("rescan did not receive the queued connect")
+	}
+
+	select {
+	case height := <-failed:
+		if height != uint32(fork.Height) {
+			t.Fatalf("first subscription used height %d", height)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rescan did not attempt to re-subscribe")
+	}
+
+	select {
+	case height := <-subscribed:
+		if height != uint32(fork.Height) {
+			t.Fatalf("fresh subscription used height %d", height)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rescan did not re-subscribe after catch-up")
+	}
+
+	replacement := *stale
+	replacement.Nonce++
+	block := ctx.chain.addNewBlockWithHeader(&replacement, false)
+	select {
+	case ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(replacement, 2):
+	case <-time.After(time.Second):
+		t.Fatal("rescan did not receive the replacement block")
+	}
+	ctx.recvBlockConnected(block)
+
+	next := ctx.chain.addNewBlock(false)
+	successor, err := ctx.chain.GetBlockHeaderByHeight(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(*successor, 3):
+	case <-time.After(time.Second):
+		t.Fatal("rescan did not receive the successor block")
+	}
+	ctx.recvBlockConnected(next)
 }
