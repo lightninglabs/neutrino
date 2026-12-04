@@ -15,6 +15,11 @@ type ErrHeaderNotFound struct {
 	error
 }
 
+// Unwrap returns the underlying header read error.
+func (e *ErrHeaderNotFound) Unwrap() error {
+	return e.error
+}
+
 // appendRaw appends a new raw header to the end of the flat file.
 func (h *headerStore) appendRaw(header []byte) error {
 	// Get current file position before writing. We'll use this position to

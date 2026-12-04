@@ -285,7 +285,7 @@ func (m *SubscriptionManager) handleNewSubscription(sub *newSubscription) error 
 	)
 	if err != nil {
 		return fmt.Errorf("unable to retrieve blocks since height=%d: "+
-			"%v", sub.bestHeight, err)
+			"%w", sub.bestHeight, err)
 	}
 
 	// We'll then attempt to deliver these notifications.
