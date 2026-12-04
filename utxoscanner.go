@@ -373,7 +373,14 @@ scanToEnd:
 		prev = hash
 
 		if block == nil {
-			reporter.NotifyProgress(height)
+			// The block was not fetched, so only its filter was
+			// checked, against the current watchlist. Only the
+			// requests watching a script in that watchlist have
+			// had this height settled.
+			reporter.NotifyProgressForWatchlist(
+				reporter.filterEntries, height,
+			)
+
 			continue
 		}
 
