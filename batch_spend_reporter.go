@@ -1,6 +1,8 @@
 package neutrino
 
 import (
+	"bytes"
+
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 )
@@ -24,7 +26,7 @@ type batchSpendReporter struct {
 
 	// outpoints caches the filter entry for each outpoint, conserving
 	// allocations when reconstructing the current filterEntries.
-	outpoints map[wire.OutPoint][]byte
+	outpoints map[wire.OutPoint][][]byte
 
 	// filterEntries holds the current set of watched outpoint, and is
 	// applied to cfilters to gauge whether we should download the block.
@@ -38,17 +40,47 @@ func newBatchSpendReporter() *batchSpendReporter {
 	return &batchSpendReporter{
 		requests:    make(map[wire.OutPoint][]*GetUtxoRequest),
 		initialTxns: make(map[wire.OutPoint]*SpendReport),
-		outpoints:   make(map[wire.OutPoint][]byte),
+		outpoints:   make(map[wire.OutPoint][][]byte),
 	}
 }
 
-// NotifyProgress notifies all requests with the last processed height.
+// NotifyProgress notifies all requests with the last processed height. It
+// is used after a block was fetched and scanned in full, which settles every
+// request for that height whether or not the block spent anything.
 func (b *batchSpendReporter) NotifyProgress(blockHeight uint32) {
 	for _, requests := range b.requests {
 		for _, r := range requests {
 			if r.onProgress != nil {
 				r.onProgress(blockHeight)
 			}
+		}
+	}
+}
+
+// NotifyProgressForWatchlist notifies only the requests whose script is in the
+// given watchlist with the last processed height. It is used after a block was
+// skipped because its filter matched none of the watchlist. A skipped block
+// settles only the requests the filter was checked for: a request whose script
+// is not in the watchlist was not checked against that block, and must not
+// record it as scanned.
+func (b *batchSpendReporter) NotifyProgressForWatchlist(
+	watchlist [][]byte, blockHeight uint32) {
+
+	entries := make(map[string]struct{}, len(watchlist))
+	for _, entry := range watchlist {
+		entries[string(entry)] = struct{}{}
+	}
+
+	for _, requests := range b.requests {
+		for _, r := range requests {
+			if r.onProgress == nil {
+				continue
+			}
+			if _, ok := entries[string(r.Input.PkScript)]; !ok {
+				continue
+			}
+
+			r.onProgress(blockHeight)
 		}
 	}
 }
@@ -143,8 +175,8 @@ func (b *batchSpendReporter) ProcessBlock(blk *wire.MsgBlock,
 	rebuildWatchlist := len(newReqs) > 0 || len(spends) > 0
 	if rebuildWatchlist {
 		b.filterEntries = b.filterEntries[:0]
-		for _, entry := range b.outpoints {
-			b.filterEntries = append(b.filterEntries, entry)
+		for _, entries := range b.outpoints {
+			b.filterEntries = append(b.filterEntries, entries...)
 		}
 	}
 }
@@ -161,14 +193,27 @@ func (b *batchSpendReporter) addNewRequests(reqs []*GetUtxoRequest) {
 
 		b.requests[outpoint] = append(b.requests[outpoint], req)
 
-		// Build the filter entry only if it is the first time seeing
-		// the outpoint.
-		if _, ok := b.outpoints[outpoint]; !ok {
-			entry := req.Input.PkScript
-			b.outpoints[outpoint] = entry
-			b.filterEntries = append(b.filterEntries, entry)
+		// Add a filter entry for the request's script if the outpoint
+		// does not already watch it, so that a block is fetched when it
+		// matches any script watched for the outpoint.
+		entries := b.outpoints[outpoint]
+		if !containsScript(entries, req.Input.PkScript) {
+			b.outpoints[outpoint] = append(entries, req.Input.PkScript)
+			b.filterEntries = append(b.filterEntries,
+				req.Input.PkScript)
 		}
 	}
+}
+
+// containsScript reports whether scripts holds script.
+func containsScript(scripts [][]byte, script []byte) bool {
+	for _, entry := range scripts {
+		if bytes.Equal(entry, script) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // findInitialTransactions searches the given block for the creation of the
