@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,38 @@ var (
 	// should it should attempt to retry processing a block.
 	errRetryBlock = errors.New("block must be retried")
 )
+
+const (
+	catchUpMaxRetries = 8
+	catchUpMinBackoff = 200 * time.Millisecond
+	catchUpMaxBackoff = 6400 * time.Millisecond
+)
+
+// waitForCatchUpRetry backs off after a transient read failure. A reorg can
+// truncate the header files between reading the tip and reading a header.
+func waitForCatchUpRetry(quit <-chan struct{}, err error, retries *int) error {
+	var timeout interface{ Timeout() bool }
+	if *retries == catchUpMaxRetries ||
+		(!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) &&
+			!(errors.As(err, &timeout) && timeout.Timeout())) {
+
+		return err
+	}
+
+	delay := min(catchUpMinBackoff<<*retries, catchUpMaxBackoff)
+	*retries = *retries + 1
+	log.Debugf("Rescan catch-up failed, retrying in %v: %v", delay, err)
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-quit:
+		return ErrRescanExit
+	case <-timer.C:
+		return nil
+	}
+}
 
 // ChainSource is an interface that's in charge of retrieving information about
 // the existing chain.
@@ -515,6 +548,7 @@ func (rs *rescanState) rescan() error {
 	// we are not current in order to catch up from the starting point to
 	// the tip of the chain.
 	current := false
+	catchUpRetries := 0
 
 	// Loop through blocks, one at a time. This relies on the underlying
 	// chain source to deliver notifications in the correct order.
@@ -689,6 +723,11 @@ rescanLoop:
 		// until we reach the tip of the chain as we know it. At this
 		// point, we'll be "current" again.
 		case false:
+			select {
+			case <-ro.quit:
+				return ErrRescanExit
+			default:
+			}
 
 			// Apply all queued filter updates.
 		updateFilterLoop:
@@ -710,7 +749,12 @@ rescanLoop:
 
 			bestBlock, err := chain.BestBlock()
 			if err != nil {
-				return err
+				if err := waitForCatchUpRetry(
+					ro.quit, err, &catchUpRetries,
+				); err != nil {
+					return err
+				}
+				continue rescanLoop
 			}
 
 			// Since we're not current, we try to manually advance
@@ -723,6 +767,7 @@ rescanLoop:
 				// we're going back to scan for missed blocks.
 				if blockSubscription != nil {
 					blockSubscription.Cancel()
+					blockSubscription = nil
 				}
 
 				// Subscribe to block notifications.
@@ -730,8 +775,14 @@ rescanLoop:
 					uint32(rs.curStamp.Height),
 				)
 				if err != nil {
-					return fmt.Errorf("unable to register "+
-						"block subscription: %v", err)
+					err = fmt.Errorf("unable to register "+
+						"block subscription: %w", err)
+					if err := waitForCatchUpRetry(
+						ro.quit, err, &catchUpRetries,
+					); err != nil {
+						return err
+					}
+					continue rescanLoop
 				}
 
 				log.Debugf("Rescan became current at %d (%s), "+
@@ -739,6 +790,7 @@ rescanLoop:
 					rs.curStamp.Height, rs.curStamp.Hash)
 
 				current = true
+				catchUpRetries = 0
 				blockRetryQueue.clear()
 
 				continue rescanLoop
@@ -752,7 +804,12 @@ rescanLoop:
 				uint32(nextHeight),
 			)
 			if err != nil {
-				return err
+				if err := waitForCatchUpRetry(
+					ro.quit, err, &catchUpRetries,
+				); err != nil {
+					return err
+				}
+				continue rescanLoop
 			}
 
 			rs.curHeader = *header
@@ -769,6 +826,7 @@ rescanLoop:
 			if err != nil {
 				return err
 			}
+			catchUpRetries = 0
 		}
 	}
 }
