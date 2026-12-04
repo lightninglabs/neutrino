@@ -191,9 +191,10 @@ func (b *batchSpendReporter) addNewRequests(reqs []*GetUtxoRequest) {
 		// Add a filter entry for the request's script if the outpoint
 		// does not already watch it, so that a block is fetched when it
 		// matches any script watched for the outpoint. The same script
-		// watched for two outpoints appears once per outpoint. The filter
-		// only needs one of them to match, and progress is reported per
-		// request against its own script, so the repeat is harmless.
+		// watched for two outpoints appears once per outpoint. The
+		// filter only needs one of them to match, and progress is
+		// reported per request against its own script, so the repeat
+		// is harmless.
 		script := req.Input.PkScript
 		entries := b.outpoints[outpoint]
 		if !containsScript(entries, script) {
