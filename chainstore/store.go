@@ -48,9 +48,9 @@ type Host interface {
 		newTip wire.BlockHeader)
 }
 
-// Store executes chain store commands. All of its methods must run on the
-// actor's goroutine, which is what makes the retained rollback safe to read
-// without a lock.
+// Store executes chain store commands. Its methods must be called serially,
+// either on the actor's goroutine or by a single sync loop. This keeps the
+// retained rollback safe to read without a lock.
 type Store struct {
 	host Host
 
