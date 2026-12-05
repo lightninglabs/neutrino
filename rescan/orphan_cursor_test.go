@@ -371,7 +371,9 @@ func TestRescanRetriesHeaderEOFAfterReorg(t *testing.T) {
 		chain.height = height
 		chain.failures = 2
 
-		chain.ntfnChan <- blockntfns.NewBlockDisconnected(stale, height, fork)
+		chain.ntfnChan <- blockntfns.NewBlockDisconnected(
+			stale, height, fork,
+		)
 		chain.ntfnChan <- blockntfns.NewBlockConnected(stale, height)
 		synctest.Wait()
 
@@ -392,7 +394,9 @@ func TestRescanRetriesHeaderEOFAfterReorg(t *testing.T) {
 		)
 		nextHeader := *chain.blockHeaders[successor]
 		chain.mu.Unlock()
-		chain.ntfnChan <- blockntfns.NewBlockConnected(nextHeader, height+1)
+		chain.ntfnChan <- blockntfns.NewBlockConnected(
+			nextHeader, height+1,
+		)
 		synctest.Wait()
 
 		require.Len(t, connected, 1)
