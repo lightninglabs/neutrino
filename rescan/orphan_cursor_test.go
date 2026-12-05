@@ -1,6 +1,8 @@
 package rescan
 
 import (
+	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -13,6 +15,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightninglabs/neutrino/blockntfns"
 	"github.com/lightninglabs/neutrino/headerfs"
 	"github.com/stretchr/testify/require"
 )
@@ -308,4 +311,95 @@ func TestDeepReorgDisconnectsArriveAfterWait(t *testing.T) {
 	require.Equal(t, fork.BlockHash(), next.CurStamp.Hash)
 	_, err = next.ProcessEvent(t.Context(), ProcessNextBlockEvent{}, env)
 	require.NoError(t, err)
+}
+
+type reorgEOFChain struct {
+	*mockChainWithTxs
+	failures int
+	height   uint32
+}
+
+func (c *reorgEOFChain) GetBlockHeaderByHeight(height uint32) (
+	*wire.BlockHeader, error) {
+
+	if height == c.height && c.failures > 0 {
+		c.failures--
+		return nil, fmt.Errorf("read block header: %w", io.EOF)
+	}
+
+	return c.mockChainWithTxs.GetBlockHeaderByHeight(height)
+}
+
+// TestRescanRetriesHeaderEOFAfterReorg checks recovery when both a queued
+// connect and the subsequent catch-up step encounter a transient read error.
+func TestRescanRetriesHeaderEOFAfterReorg(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := &reorgEOFChain{
+			mockChainWithTxs: newMockChainWithTxs(3),
+		}
+		best, err := chain.BestBlock()
+		require.NoError(t, err)
+		height := uint32(best.Height)
+		stale := *chain.blockHeaders[best.Hash]
+		fork := *chain.blockHeaders[stale.PrevBlock]
+
+		connected := make(chan chainhash.Hash, 2)
+		actor := mustNewRescanActor(t, ActorConfig{
+			Chain:       chain,
+			StartStamp:  *best,
+			StartHeader: stale,
+			Callbacks: Callbacks{
+				OnBlockConnected: func(hash *chainhash.Hash,
+					_ int32, _ time.Time) {
+
+					connected <- *hash
+				},
+			},
+		})
+		actor.Start()
+		defer func() {
+			actor.Stop()
+			actor.WaitForShutdown()
+		}()
+		synctest.Wait()
+
+		chain.mu.Lock()
+		replacement := reorgAbove(
+			t, chain.mockChainWithTxs, best.Height-1, best.Height,
+		)
+		chain.mu.Unlock()
+		chain.height = height
+		chain.failures = 2
+
+		chain.ntfnChan <- blockntfns.NewBlockDisconnected(
+			stale, height, fork,
+		)
+		chain.ntfnChan <- blockntfns.NewBlockConnected(stale, height)
+		synctest.Wait()
+
+		state, err := actor.CurrentState(t.Context())
+		require.NoError(t, err)
+		require.IsType(t, &StateSyncing{}, state)
+		require.Zero(t, chain.failures)
+		require.Empty(t, connected)
+
+		time.Sleep(retryInterval)
+		synctest.Wait()
+		require.Len(t, connected, 1)
+		require.Equal(t, replacement, <-connected)
+
+		chain.mu.Lock()
+		successor := reorgAbove(
+			t, chain.mockChainWithTxs, best.Height, best.Height+1,
+		)
+		nextHeader := *chain.blockHeaders[successor]
+		chain.mu.Unlock()
+		chain.ntfnChan <- blockntfns.NewBlockConnected(
+			nextHeader, height+1,
+		)
+		synctest.Wait()
+
+		require.Len(t, connected, 1)
+		require.Equal(t, successor, <-connected)
+	})
 }

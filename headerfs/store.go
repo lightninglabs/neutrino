@@ -773,7 +773,9 @@ func (h *blockHeaderStore) ChainTip() (*wire.BlockHeader, uint32, error) {
 
 	latestHeader, err := h.readHeader(tipHeight)
 	if err != nil {
-		return nil, 0, fmt.Errorf("unable to read block header: %v", err)
+		return nil, 0, fmt.Errorf(
+			"unable to read block header: %w", err,
+		)
 	}
 
 	return &latestHeader, tipHeight, nil
@@ -1127,7 +1129,9 @@ func (f *filterHeaderStore) ChainTip() (*chainhash.Hash, uint32, error) {
 
 	latestHeader, err := f.readHeader(tipHeight)
 	if err != nil {
-		return nil, 0, fmt.Errorf("unable to read filter header: %v", err)
+		return nil, 0, fmt.Errorf(
+			"unable to read filter header: %w", err,
+		)
 	}
 
 	return latestHeader, tipHeight, nil

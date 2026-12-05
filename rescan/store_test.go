@@ -2,6 +2,8 @@ package rescan
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"testing"
 
@@ -10,15 +12,17 @@ import (
 )
 
 // TestStoreErrClassification checks which header store errors end the
-// rescan: a missing header is a reorg race and is retried, and any other
-// read failure ends it. The headerfs tests cover the flat file store's
-// wrapped read errors.
+// rescan. A reorg can make a header temporarily unavailable. The actor
+// also retries timeouts, while permanent I/O failures end the scan.
 func TestStoreErrClassification(t *testing.T) {
-	notFound := []error{
+	retryable := []error{
 		headerfs.ErrHashNotFound,
 		headerfs.ErrHeightNotFound,
+		fmt.Errorf("read block header: %w", io.EOF),
+		io.ErrUnexpectedEOF,
+		fmt.Errorf("read chain tip: %w", os.ErrDeadlineExceeded),
 	}
-	for _, err := range notFound {
+	for _, err := range retryable {
 		require.Equal(t, err, storeErr(err), "%v", err)
 	}
 
