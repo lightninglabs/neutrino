@@ -11,14 +11,9 @@ import (
 	"github.com/lightninglabs/neutrino/headerfs"
 )
 
-// HeaderStoreError is a failed read of the header store. Like the legacy
-// rescan loop, the actor ends the rescan on one instead of retrying it.
-//
-// A read that finds no header is not one: a reorg that rolls the header
-// store back can make a hash or a height disappear between two reads, and
-// the disconnect notifications that follow let the scan recover. The flat
-// file store reports any failed read as a missing header, so only a read
-// past its end, or a sql store's missing row, counts as one.
+// HeaderStoreError is a terminal header store read failure. A reorg can
+// remove a header between reads, so missing headers and short reads are
+// retried. Timeouts are also retried.
 type HeaderStoreError struct {
 	Err error
 }
@@ -33,21 +28,24 @@ func (e *HeaderStoreError) Unwrap() error {
 	return e.Err
 }
 
-// storeErr wraps a header store read error in a HeaderStoreError, unless it
-// is nil or reports a header that is not there.
+// storeErr wraps a header store read error in a HeaderStoreError unless
+// the actor can retry it.
 func storeErr(err error) error {
 	var notFound *headerfs.ErrHeaderNotFound
+	var timeout interface{ Timeout() bool }
 	switch {
 	case err == nil,
 		errors.Is(err, headerfs.ErrHashNotFound),
-		errors.Is(err, headerfs.ErrHeightNotFound):
+		errors.Is(err, headerfs.ErrHeightNotFound),
+		errors.Is(err, io.EOF),
+		errors.Is(err, io.ErrUnexpectedEOF):
 
 		return err
 
-	case errors.As(err, &notFound) && (errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, sql.ErrNoRows)):
+	case errors.As(err, &notFound) && errors.Is(err, sql.ErrNoRows):
+		return err
 
+	case errors.As(err, &timeout) && timeout.Timeout():
 		return err
 	}
 
