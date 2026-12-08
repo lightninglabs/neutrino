@@ -72,11 +72,16 @@ const (
 	// resolution, or the filter query of header mismatch resolution. Only
 	// honest peers do, for data they already served.
 	cfhSkipFollowUp
+
+	// cfhServeLeave answers, then disconnects a few seconds after the
+	// broadcast started, usually after the round ended, and comes back
+	// later.
+	cfhServeLeave
 )
 
 var cfhActionNames = []string{
 	"answer", "forge", "silent", "leave", "rejoin", "late", "down",
-	"skipfollowup",
+	"skipfollowup", "serveleave",
 }
 
 // cfhAction is what a peer does in one broadcast, and when.
@@ -103,6 +108,10 @@ func (a cfhAction) String() string {
 
 	case cfhLeave:
 		return fmt.Sprintf("%s@%v+%v", name, a.delay, a.down)
+
+	case cfhServeLeave:
+		return fmt.Sprintf("%s@%v/%d+%v", name, a.delay, a.variant,
+			a.down)
 
 	case cfhStaySilent, cfhStayDown, cfhSkipFollowUp:
 		return name
@@ -489,6 +498,18 @@ func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed,
 	}
 
 	switch op & 7 {
+	case 1:
+		// A peer that serves a round and then disconnects, which is
+		// the churn a node sees most.
+		if w.enabled(cfhDisconnect) && w.spendLocked(p) {
+			return cfhAction{
+				kind:    cfhServeLeave,
+				delay:   answer.delay,
+				down:    w.downLocked(p, arg),
+				variant: arg,
+			}
+		}
+
 	case 2:
 		if !p.honest && w.enabled(cfhForge) {
 			return cfhAction{
@@ -519,18 +540,11 @@ func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed,
 
 	case 4:
 		if w.enabled(cfhDisconnect) && w.spendLocked(p) {
-			down := time.Duration(1+int(arg)%cfhHonestDownSteps) *
-				ConnectionRetryInterval
-			if !p.honest {
-				down = time.Duration(2+3*int(arg)) *
-					time.Second
-			}
-
 			return cfhAction{
 				kind: cfhLeave,
 				delay: time.Duration(1+int(arg%8)*700) *
 					time.Millisecond,
-				down: down,
+				down: w.downLocked(p, arg),
 			}
 		}
 
@@ -551,6 +565,17 @@ func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed,
 	}
 
 	return answer
+}
+
+// downLocked returns how long peer p stays away after it disconnects on its
+// own: an honest peer is back within cfhHonestDownSteps redials.
+func (w *cfhWorld) downLocked(p *cfhPeer, arg byte) time.Duration {
+	if !p.honest {
+		return time.Duration(2+3*int(arg)) * time.Second
+	}
+
+	return time.Duration(1+int(arg)%cfhHonestDownSteps) *
+		ConnectionRetryInterval
 }
 
 // spendLocked takes one honest fault from the budget, and reports whether
@@ -601,9 +626,13 @@ func (w *cfhWorld) planLocked(kind string) []*cfhPeer {
 			p.action))
 
 		switch p.action.kind {
-		case cfhLeave, cfhRejoin:
+		case cfhLeave, cfhRejoin, cfhServeLeave:
 			conn, down := p.conn, p.action.down
 			at := now.Add(p.action.delay + w.offset(p) + 500)
+			if p.action.kind == cfhServeLeave {
+				at = at.Add(time.Duration(1+p.action.variant%4) *
+					time.Second)
+			}
 			w.scheduleLocked(at, func() {
 				w.mu.Lock()
 				defer w.mu.Unlock()

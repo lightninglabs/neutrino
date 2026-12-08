@@ -717,8 +717,8 @@ func (r *cfhRun) step(effect filtersync.Effect) (filtersync.Event, bool) {
 }
 
 // idle is called when the Syncer would wait for the block tip to move. While
-// ops are left and new blocks may arrive, it extends the chain and returns
-// true. Otherwise the run is at its goal, which it checks, and it returns
+// ops are left and new blocks may arrive, it waits up to 15 seconds, extends
+// the chain and returns true. Otherwise the run is at its goal, which it checks, and it returns
 // false.
 func (r *cfhRun) idle() bool {
 	op, ok := r.world.extendOp()
@@ -733,6 +733,9 @@ func (r *cfhRun) idle() bool {
 			count = cfhChainHeight - height
 		}
 		if count > 0 {
+			// Blocks take a while to arrive, and peers come and go
+			// in the meantime.
+			time.Sleep(time.Duration(op>>2%16) * time.Second)
 			r.extend(height, count)
 			return r.failure == ""
 		}
