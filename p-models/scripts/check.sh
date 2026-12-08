@@ -114,7 +114,7 @@ for testcase in tcFilterTipQuorum2v1 tcFilterTipQuorum3v2; do
 done
 
 for testcase in tcFilterTipAnyReply tcFilterTipNoHold \
-    tcFilterTipForgetDropped tcFilterTipLag; do
+    tcFilterTipForgetDropped tcFilterTipNoRenew tcFilterTipLag; do
 
     run_model_expect_bug "wrote forged filter header" \
         "filter tip ${testcase}" \

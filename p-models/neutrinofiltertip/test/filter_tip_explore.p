@@ -42,6 +42,12 @@
 //     count as having left, and must find a forged write: the honest peer
 //     that disagreed is gone in the next round, which counts only the
 //     byzantine reply.
+//   * tcFilterTipNoRenew runs the shipped rule except that a peer that leaves
+//     again while it still counts keeps its first deadline, and must find a
+//     forged write: an honest peer that comes back and leaves again stops
+//     counting while it's still away. The shipped rule renews the deadline,
+//     at the cost that a peer that leaves every time it's asked counts for
+//     as long as it keeps doing so.
 //   * tcFilterTipLag runs the shipped rule with honest peers that can lag
 //     behind the block, and must find a forged write. That's the residual
 //     the quorum doesn't close: a byzantine peer that has a block before any
@@ -64,7 +70,7 @@ fun ExploreMaxDown(): int { return 2; }
 fun ExploreHoldRounds(): int { return 3; }
 
 // ExploreFaults bounds the honest faults in one schedule.
-fun ExploreFaults(): int { return 3; }
+fun ExploreFaults(): int { return 5; }
 
 // ExploreMaxRounds bounds the rounds before a schedule must have written.
 fun ExploreMaxRounds(): int { return 16; }
@@ -317,6 +323,15 @@ machine FilterTipForgetDropped {
     }
 }
 
+machine FilterTipNoRenew {
+    start state Init {
+        entry {
+            new FilterTipExplorer((rule = RuleQuorumNoRenew, honest = 2,
+                byzantine = 1, lag = false));
+        }
+    }
+}
+
 machine FilterTipLag {
     start state Init {
         entry {
@@ -343,3 +358,6 @@ test tcFilterTipLag [main=FilterTipLag]:
 
 test tcFilterTipForgetDropped [main=FilterTipForgetDropped]:
     assert FilterTipSafety in { FilterTipForgetDropped, FilterTipExplorer };
+
+test tcFilterTipNoRenew [main=FilterTipNoRenew]:
+    assert FilterTipSafety in { FilterTipNoRenew, FilterTipExplorer };
