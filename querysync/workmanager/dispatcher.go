@@ -93,6 +93,10 @@ type syncOpts struct {
 	// ready.
 	ignoreCooldown bool
 
+	// ignoreQuarantine reports quarantined peers as if they weren't,
+	// for a job no other peer can take.
+	ignoreQuarantine bool
+
 	// ready, if non-empty, names a peer that is reported ready no matter
 	// what, because it is the one asking for work.
 	ready string
@@ -538,10 +542,16 @@ func (d *dispatcher) workerState(peerID string, worker *activeWorker,
 	case peerID == opts.ready:
 		return querysync.PeerReady, false
 
+	// A quarantined peer is only busy when it took a job as the last
+	// resort, so more work must not queue behind it while others can
+	// take it.
 	case worker.activeJob != nil:
-		return querysync.PeerBusy, false
+		quarantined := !opts.ignoreQuarantine &&
+			now.Before(worker.quarantine)
 
-	case now.Before(worker.quarantine):
+		return querysync.PeerBusy, quarantined
+
+	case !opts.ignoreQuarantine && now.Before(worker.quarantine):
 		return querysync.PeerQuarantined, true
 
 	case now.Before(worker.hardCooldown):

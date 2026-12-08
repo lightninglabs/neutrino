@@ -142,9 +142,9 @@ type Config struct {
 
 	// OnPeerUnresponsive gives the caller access to a peer that repeatedly
 	// failed to respond to assigned queries. Callers can use this to
-	// extend the normal peer ban system; the work manager also quarantines
-	// the peer locally so it is not selected while the callback
-	// disconnects it.
+	// extend the normal peer ban system. The work manager also
+	// quarantines the peer locally, so it only gets a job no other peer
+	// can take, until it answers one.
 	OnPeerUnresponsive func(Peer)
 
 	// Ranking is used to rank the connected peers when determining who to
