@@ -70,6 +70,10 @@ var cfhRegressionSeeds = []string{
 	// Syncer used to settle on.
 	"7b4b6ae57d157d04f88c67340adea0e5e2d14756c91587f211c49b888cbf" +
 		"e2f427f774b500c25b1275bc5f1dd81a890e",
+
+	// Production bans two byzantine peers in one effect, in map order,
+	// which the world used to log in that order.
+	"ee0f38f06666889c91c902b7cb",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.

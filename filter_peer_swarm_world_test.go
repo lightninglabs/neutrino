@@ -319,11 +319,22 @@ type cfhWorld struct {
 	start  time.Time
 
 	// log records everything that happened, and banLog every ban.
-	// effectLog buffers the bans and disconnects of the current effect,
-	// which production may make in map order, so they can be sorted.
-	log       []string
-	banLog    []string
-	effectLog []string
+	// effectLog and effectDrops buffer the bans and disconnects of the
+	// current effect, which production may make in map order, so they
+	// can be applied in slot order when the effect ends.
+	log         []string
+	banLog      []string
+	effectLog   []string
+	effectDrops []cfhDrop
+}
+
+// cfhDrop is a connection that production cut during an effect. Its log
+// line and redial wait for the end of the effect.
+type cfhDrop struct {
+	p    *cfhPeer
+	id   int32
+	down time.Duration
+	why  string
 }
 
 // newCFHWorld creates the peers of a run, all connected. The honest and
@@ -674,14 +685,32 @@ func (w *cfhWorld) connectLocked(p *cfhPeer) {
 // dropLocked takes peer p's connection down. A peer that isn't banned comes
 // back after down, or at once if down is zero.
 func (w *cfhWorld) dropLocked(p *cfhPeer, down time.Duration, why string) {
-	c := p.conn
+	c := w.cutLocked(p)
 	if c == nil {
 		return
+	}
+	w.afterDropLocked(p, c.id, down, why)
+}
+
+// cutLocked closes peer p's connection and returns it, or nil if p is not
+// connected.
+func (w *cfhWorld) cutLocked(p *cfhPeer) *cfhConn {
+	c := p.conn
+	if c == nil {
+		return nil
 	}
 	p.conn = nil
 	c.closed = true
 	close(c.quit)
-	w.logLocked("drop %d#%d %s", p.slot, c.id, why)
+
+	return c
+}
+
+// afterDropLocked logs the drop of connection id and schedules the redial.
+func (w *cfhWorld) afterDropLocked(p *cfhPeer, id int32,
+	down time.Duration, why string) {
+
+	w.logLocked("drop %d#%d %s", p.slot, id, why)
 
 	switch {
 	case p.banned:
@@ -727,10 +756,9 @@ func (w *cfhWorld) banPeer(addr string, reason banman.Reason) error {
 		role = "honest"
 	}
 	entry := fmt.Sprintf("ban %d(%s) %v", p.slot, role, reason)
-	w.banLog = append(w.banLog, entry)
 	w.effectLog = append(w.effectLog, entry)
 	p.banned = true
-	w.dropLocked(p, 0, "ban")
+	w.effectDropLocked(p, 0, "ban")
 
 	return nil
 }
@@ -747,7 +775,7 @@ func (w *cfhWorld) disconnectPeer(addr string) error {
 	}
 	w.effectLog = append(w.effectLog, fmt.Sprintf("disconnect %d",
 		p.slot))
-	w.dropLocked(p, ConnectionRetryInterval, "disconnect")
+	w.effectDropLocked(p, ConnectionRetryInterval, "disconnect")
 
 	return nil
 }
@@ -769,10 +797,37 @@ func (w *cfhWorld) endEffect(name, outcome string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	slices.SortStableFunc(w.effectDrops, func(a, b cfhDrop) int {
+		return a.p.slot - b.p.slot
+	})
+	for _, d := range w.effectDrops {
+		w.afterDropLocked(d.p, d.id, d.down, d.why)
+	}
+	w.effectDrops = nil
+
 	slices.Sort(w.effectLog)
+	for _, entry := range w.effectLog {
+		if strings.HasPrefix(entry, "ban ") {
+			w.banLog = append(w.banLog, entry)
+		}
+	}
 	w.logLocked("effect %s %s %s", name, outcome,
 		strings.Join(w.effectLog, ", "))
 	w.effectLog = nil
+}
+
+// effectDropLocked cuts peer p's connection at once, and leaves its log
+// line and redial to the end of the effect.
+func (w *cfhWorld) effectDropLocked(p *cfhPeer, down time.Duration,
+	why string) {
+
+	c := w.cutLocked(p)
+	if c == nil {
+		return
+	}
+	w.effectDrops = append(w.effectDrops, cfhDrop{
+		p: p, id: c.id, down: down, why: why,
+	})
 }
 
 // scheduleLocked queues fn to run on the scheduler at the given time.
