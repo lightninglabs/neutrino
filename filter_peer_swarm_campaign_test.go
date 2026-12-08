@@ -84,6 +84,12 @@ var cfhRegressionSeeds = []string{
 	// conflict resolution, and the byzantine peer left used to settle
 	// the conflict on its own forged list.
 	"ad6d4237222d3174307539387d38373263",
+
+	// With a corrupted filter tip, two honest peers answer a round and
+	// disconnect before the next one, which used to go to the byzantine
+	// peer left with a quorum of one and write its headers.
+	"c625e7d957a6dfdb2c4b139a958d403d8c817e8e52c8185dc89a67762a12a873" +
+		"14b89b61328fe57c893162484cd7d6329048e13a36eb6a3ceffd91",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.
