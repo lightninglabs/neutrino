@@ -6,7 +6,8 @@
 //
 //   * an honest peer answers with the honest filter header, disconnects and
 //     comes back up to ExploreMaxDown rounds later (zero means it's redialed
-//     before the round ends, on a new connection), or, in the lag
+//     before the round ends, on a new connection), answers but misses the
+//     follow-up filter query, or, in the lag
 //     configuration, stays silent because it doesn't have the block yet;
 //   * a byzantine peer answers with a forged header or the honest one, stays
 //     silent, disconnects, reconnects within the round, or connects late and
@@ -36,13 +37,18 @@
 //   * tcFilterTipNoHold runs the quorum but forgets the peers that left once
 //     a round ends, and must find a forged write: the honest peers stay down
 //     for a second round, which then counts only the byzantine reply.
+//   * tcFilterTipForgetDropped runs the shipped rule except that a peer
+//     mismatch resolution disconnects for missing the filter query doesn't
+//     count as having left, and must find a forged write: the honest peer
+//     that disagreed is gone in the next round, which counts only the
+//     byzantine reply.
 //   * tcFilterTipLag runs the shipped rule with honest peers that can lag
 //     behind the block, and must find a forged write. That's the residual
 //     the quorum doesn't close: a byzantine peer that has a block before any
 //     honest peer does is the only one that can answer for it.
 //
-// scripts/check.sh runs the first two expecting no bug and the last three
-// expecting one, so each part of the rule is shown to matter.
+// scripts/check.sh runs the first two expecting no bug and the rest expecting
+// a forged write, so each part of the rule is shown to matter.
 
 event eTipWritten: int;
 event eTipBanned: (peer: int, honest: bool);
@@ -94,6 +100,7 @@ machine FilterTipExplorer {
     var now: int;
     var faults: int;
     var next_conn: int;
+    var dropped: set[int];
 
     start state Init {
         entry (config: TipConfig) {
@@ -168,6 +175,11 @@ machine FilterTipExplorer {
             return replies;
         }
         replies[i] = HonestTip();
+        if (faults > 0 && $) {
+            // It answers, then misses the follow-up filter query.
+            faults = faults - 1;
+            dropped += (i);
+        }
         return replies;
     }
 
@@ -187,6 +199,9 @@ machine FilterTipExplorer {
         op = choose(5);
         if (op == 0) {
             replies[i] = ForgedTip();
+            if ($) {
+                dropped += (i);
+            }
         } else if (op == 1) {
             replies[i] = HonestTip();
         } else if (op == 3) {
@@ -204,6 +219,7 @@ machine FilterTipExplorer {
         var decision: TipDecision;
         var i: int;
 
+        dropped = default(set[int]);
         round.asked = Connections();
         while (i < sizeof(peers)) {
             if (!peers[i].banned) {
@@ -217,6 +233,7 @@ machine FilterTipExplorer {
         }
         round.connected = Connections();
         round.replies = replies;
+        round.dropped = dropped;
 
         decision = DecideTip(cfg.rule, round, hold, now,
             ExploreHoldRounds());
@@ -228,6 +245,12 @@ machine FilterTipExplorer {
                 announce eTipBanned, (peer = i, honest = peers[i].honest);
                 peers[i].banned = true;
                 peers[i].up = false;
+            } else if (i in decision.disconnected) {
+                if (peers[i].honest) {
+                    Disconnect(i, choose(ExploreMaxDown()) + 1);
+                } else {
+                    Disconnect(i, 1);
+                }
             }
             i = i + 1;
         }
@@ -285,6 +308,15 @@ machine FilterTipNoHold {
     }
 }
 
+machine FilterTipForgetDropped {
+    start state Init {
+        entry {
+            new FilterTipExplorer((rule = RuleQuorumForgetDropped,
+                honest = 2, byzantine = 1, lag = false));
+        }
+    }
+}
+
 machine FilterTipLag {
     start state Init {
         entry {
@@ -308,3 +340,6 @@ test tcFilterTipNoHold [main=FilterTipNoHold]:
 
 test tcFilterTipLag [main=FilterTipLag]:
     assert FilterTipSafety in { FilterTipLag, FilterTipExplorer };
+
+test tcFilterTipForgetDropped [main=FilterTipForgetDropped]:
+    assert FilterTipSafety in { FilterTipForgetDropped, FilterTipExplorer };

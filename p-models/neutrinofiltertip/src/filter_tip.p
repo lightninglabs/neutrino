@@ -16,8 +16,11 @@
 //     that left keeps counting in later rounds until it answers, is asked
 //     again and stays connected, or cfHeaderQuorumHold passes, here a number
 //     of rounds. A write clears the peers held.
-//   * ResolveTip is resolveCFHeaderMismatches: when the replies disagree, the
-//     block decides, and the peers that served the other value are banned.
+//   * ResolveTip is resolveCFHeaderMismatches: when the replies disagree,
+//     peers that don't answer the follow-up filter query are disconnected
+//     without a ban, and they count as having left. If the rest still
+//     disagree, the block decides, and the peers that served the other value
+//     are banned.
 //
 // A filter header value is an int: HonestTip is the one that matches the
 // block, ForgedTip is any other.
@@ -38,6 +41,10 @@ enum TipRule {
     // that left once the round ends.
     RuleQuorumNoHold,
 
+    // RuleQuorumForgetDropped is the shipped rule, except that the peers
+    // mismatch resolution disconnects don't count as having left.
+    RuleQuorumForgetDropped,
+
     // RuleQuorum is the shipped rule: the quorum, with the peers that left
     // held for a bounded number of rounds.
     RuleQuorum
@@ -47,12 +54,14 @@ enum TipRule {
 // one session with it: a peer that reconnects comes back on a new connection,
 // as it gets a new peer id in production. asked maps each connection up when
 // the round started to its peer, connected does the same for the connections
-// up when it ended, and replies maps each peer that answered to the value it
-// served.
+// up when it ended, replies maps each peer that answered to the value it
+// served, and dropped holds the peers that won't answer a follow-up filter
+// query.
 type TipRound = (
     asked: map[int, int],
     connected: map[int, int],
-    replies: map[int, int]
+    replies: map[int, int],
+    dropped: set[int]
 );
 
 // TipHold maps each peer that left during a recent round to the first round
@@ -65,6 +74,7 @@ type TipDecision = (
     value: int,
     need: int,
     banned: set[int],
+    disconnected: set[int],
     hold: TipHold
 );
 
@@ -111,32 +121,59 @@ fun TipQuorum(hold: TipHold, round: TipRound, now: int,
     return (need = counted / 2 + 1, hold = hold);
 }
 
-// ResolveTip bans the peers whose value the block contradicts when the
-// replies disagree, and returns the banned peers and the value the rest
-// agree on. With no replies, the value is zero.
-fun ResolveTip(replies: map[int, int]): (banned: set[int], value: int,
-    agreeing: int) {
+// Disagree reports whether the replies hold more than one value.
+fun Disagree(replies: map[int, int]): bool {
+    var peer: int;
+    var first: int;
+
+    foreach (peer in keys(replies)) {
+        if (first == 0) {
+            first = replies[peer];
+        } else if (replies[peer] != first) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ResolveTip settles replies that disagree. The peers in dropped that
+// answered are disconnected without a ban. If the rest still disagree, the
+// peers whose value the block contradicts are banned. It returns the banned
+// and disconnected peers and the value the rest agree on, which is zero with
+// no replies left.
+fun ResolveTip(replies: map[int, int], dropped: set[int]): (
+    banned: set[int], disconnected: set[int], value: int, agreeing: int) {
 
     var banned: set[int];
+    var disconnected: set[int];
     var peer: int;
-    var have_honest: bool;
     var value: int;
     var agreeing: int;
 
-    foreach (peer in keys(replies)) {
-        if (replies[peer] == HonestTip()) {
-            have_honest = true;
+    if (Disagree(replies)) {
+        foreach (peer in dropped) {
+            if (peer in replies) {
+                disconnected += (peer);
+                replies -= (peer);
+            }
+        }
+    }
+    if (Disagree(replies)) {
+        foreach (peer in keys(replies)) {
+            if (replies[peer] != HonestTip()) {
+                banned += (peer);
+            }
+        }
+        foreach (peer in banned) {
+            replies -= (peer);
         }
     }
     foreach (peer in keys(replies)) {
-        if (have_honest && replies[peer] != HonestTip()) {
-            banned += (peer);
-            continue;
-        }
         value = replies[peer];
         agreeing = agreeing + 1;
     }
-    return (banned = banned, value = value, agreeing = agreeing);
+    return (banned = banned, disconnected = disconnected, value = value,
+        agreeing = agreeing);
 }
 
 // DecideTip runs one round under rule.
@@ -146,25 +183,34 @@ fun DecideTip(rule: TipRule, round: TipRound, hold: TipHold, now: int,
     var need: int;
     var quorum: (need: int, hold: TipHold);
     var fresh: TipHold;
-    var resolved: (banned: set[int], value: int, agreeing: int);
+    var resolved: (banned: set[int], disconnected: set[int], value: int,
+        agreeing: int);
+    var peer: int;
 
     need = 1;
     if (rule == RuleQuorumNoHold) {
         quorum = TipQuorum(fresh, round, now, hold_rounds);
         need = quorum.need;
-    } else if (rule == RuleQuorum) {
+    } else if (rule != RuleAnyReply) {
         quorum = TipQuorum(hold, round, now, hold_rounds);
         need = quorum.need;
         hold = quorum.hold;
     }
 
-    resolved = ResolveTip(round.replies);
+    resolved = ResolveTip(round.replies, round.dropped);
+    if (rule == RuleQuorum) {
+        foreach (peer in resolved.disconnected) {
+            hold[peer] = now + hold_rounds;
+        }
+    }
     if (resolved.agreeing == 0 || resolved.agreeing < need) {
         return (written = false, value = 0, need = need,
-            banned = resolved.banned, hold = hold);
+            banned = resolved.banned,
+            disconnected = resolved.disconnected, hold = hold);
     }
 
     // A write clears the peers held.
     return (written = true, value = resolved.value, need = need,
-        banned = resolved.banned, hold = fresh);
+        banned = resolved.banned, disconnected = resolved.disconnected,
+        hold = fresh);
 }
