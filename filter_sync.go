@@ -1498,6 +1498,7 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	fType wire.FilterType) map[string][]*chainhash.Hash {
 
 	checkpoints := make(map[string][]*chainhash.Hash)
+	asked := c.cfg.cfHeaderPeers()
 	getCheckptMsg := wire.NewMsgGetCFCheckpt(fType, lastHash)
 	err := c.cfg.Broadcaster.Broadcast(&querysyncwm.Broadcast{
 		Msg: getCheckptMsg,
@@ -1517,6 +1518,27 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	}, querysyncwm.Timeout(QueryTimeout))
 	if err != nil {
 		log.Debugf("Checkpoint broadcast ended early: %v", err)
+	}
+
+	// The checkpoints we settle on decide which peers the checkpointed
+	// fetch bans, so the round needs answers from a majority of the peers
+	// that took part, counted the same way as for the uncheckpointed
+	// cfheaders. Otherwise, when the other peers disconnect mid-round,
+	// the one peer left would pick the checkpoints on its own. With too
+	// few answers we return none, and the Syncer retries.
+	answered := make(map[string]struct{}, len(checkpoints))
+	for peer := range checkpoints {
+		answered[peer] = struct{}{}
+	}
+	need := cfHeaderQuorum(
+		c.departedPeers(), asked, c.cfg.cfHeaderPeers(), answered,
+		time.Now(),
+	)
+	if len(checkpoints) < need {
+		log.Warnf("Only %d peers served checkpoints up to %v, need %d",
+			len(checkpoints), lastHash, need)
+
+		return nil
 	}
 
 	return checkpoints
