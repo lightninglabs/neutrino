@@ -79,6 +79,11 @@ var cfhRegressionSeeds = []string{
 	// A peer comes back from a leave at the same instant a round it
 	// started times out, so the two used to race.
 	"5826591439302132d46337433043595a62426b6b586b276b6b6b",
+
+	// An honest peer misses the follow-up query during checkpoint
+	// conflict resolution, and the byzantine peer left used to settle
+	// the conflict on its own forged list.
+	"ad6d4237222d3174307539387d38373263",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.
