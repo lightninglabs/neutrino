@@ -1371,7 +1371,7 @@ func (s *ChainService) QuarantinePeer(addr string, duration time.Duration) {
 
 	// Hand off without blocking the caller. The block handler calls this,
 	// and peerHandler, the only reader of s.query, can itself be blocked
-	// handing a new peer to the block handler's full peerChan: a
+	// handing a new peer to the block handler's full mailbox: a
 	// synchronous send deadlocks both until shutdown. Quarantines keep the
 	// latest expiry, so their arrival order does not matter.
 	//
