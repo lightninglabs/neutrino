@@ -30,6 +30,10 @@ type subConnPeersMsg struct {
 type quarantinePeerMsg struct {
 	addr  string
 	until time.Time
+
+	// sparePermanent leaves the address alone if it's a permanent peer
+	// when the message is handled.
+	sparePermanent bool
 }
 
 type getPeersMsg struct {
@@ -129,6 +133,19 @@ func (s *ChainService) handleQuery(state *peerState, querymsg interface{}) {
 		}
 
 	case quarantinePeerMsg:
+		// The address is looked up as the message is handled, since a
+		// peer we found ourselves can be made permanent while it's
+		// connected, and its ServerPeer is then kept.
+		_, permanent := state.permanent[peerKey(msg.addr)]
+		if msg.sparePermanent && permanent {
+			log.Infof("Not quarantining permanent peer %v",
+				msg.addr)
+
+			break
+		}
+
+		log.Warnf("Quarantining peer %v until %s", msg.addr,
+			msg.until.Format(time.RFC3339))
 		s.quarantine.add(msg.addr, msg.until)
 		state.forAllPeers(func(sp *ServerPeer) {
 			if sp.Addr() == msg.addr {

@@ -1348,8 +1348,14 @@ func (s *ChainService) BanPeer(addr string, reason banman.Reason) error {
 // disconnected, but its IP address is deliberately not banned: slow or
 // overloaded peers are common, and an address ban would also catch unrelated
 // peers behind the same NAT or on localhost.
+//
+// A permanent peer, one the user named with ConnectPeers or AddPeers, is
+// never quarantined for this. With ConnectPeers it may be the only peer
+// there is, and a quarantine would refuse every redial to it for the whole
+// period. The work manager's own quarantine already sends its queries
+// elsewhere when another peer can take them.
 func (s *ChainService) onPeerUnresponsive(peer querysyncwm.Peer) {
-	s.QuarantinePeer(peer.Addr(), unresponsivePeerQuarantine)
+	s.quarantinePeer(peer.Addr(), unresponsivePeerQuarantine, true)
 }
 
 // DisconnectPeer disconnects a peer without recording a ban.
@@ -1365,9 +1371,15 @@ func (s *ChainService) DisconnectPeer(addr string) error {
 // peer's IP address, so multiple localhost or NAT-shared peers are not grouped
 // together.
 func (s *ChainService) QuarantinePeer(addr string, duration time.Duration) {
+	s.quarantinePeer(addr, duration, false)
+}
+
+// quarantinePeer quarantines the address for the duration, unless
+// sparePermanent is set and the address is a permanent peer.
+func (s *ChainService) quarantinePeer(addr string, duration time.Duration,
+	sparePermanent bool) {
+
 	until := time.Now().Add(duration)
-	log.Warnf("Quarantining peer %v until %s", addr,
-		until.Format(time.RFC3339))
 
 	// Hand off without blocking the caller. The block handler calls this,
 	// and peerHandler, the only reader of s.query, can itself be blocked
@@ -1377,7 +1389,11 @@ func (s *ChainService) QuarantinePeer(addr string, duration time.Duration) {
 	//
 	// Callers (the block and work managers) stop before Stop waits on
 	// s.wg, so the Add below is ordered before that Wait.
-	msg := quarantinePeerMsg{addr: addr, until: until}
+	msg := quarantinePeerMsg{
+		addr:           addr,
+		until:          until,
+		sparePermanent: sparePermanent,
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -1697,6 +1713,7 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 		return false
 	}
 	if s.quarantine.active(sp.Addr(), time.Now()) {
+		log.Infof("Disconnecting quarantined peer %v", sp)
 		sp.Disconnect()
 		return false
 	}
@@ -2052,6 +2069,7 @@ func (s *ChainService) dialPeer(
 			return nil, errPeerBanned
 		}
 		if s.quarantine.active(peerAddr, time.Now()) {
+			log.Infof("Not dialing quarantined peer %v", peerAddr)
 			return nil, errPeerQuarantined
 		}
 

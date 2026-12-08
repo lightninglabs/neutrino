@@ -266,6 +266,31 @@ func TestOnPeerUnresponsiveQuarantines(t *testing.T) {
 	}
 }
 
+// TestQuarantineSparesPermanentOnlyWhenUnresponsive checks that only the
+// quarantine for an unresponsive query peer asks the peer handler to spare
+// permanent peers. Other callers of QuarantinePeer, such as header sync,
+// quarantine permanent peers too.
+func TestQuarantineSparesPermanentOnlyWhenUnresponsive(t *testing.T) {
+	t.Parallel()
+
+	s := &ChainService{
+		query: make(chan interface{}, 2),
+		quit:  make(chan struct{}),
+	}
+
+	s.onPeerUnresponsive(&scriptedPeer{addr: "1.2.3.4:8333"})
+	s.wg.Wait()
+	q, ok := (<-s.query).(quarantinePeerMsg)
+	require.True(t, ok)
+	require.True(t, q.sparePermanent)
+
+	s.QuarantinePeer("1.2.3.4:8333", time.Second)
+	s.wg.Wait()
+	q, ok = (<-s.query).(quarantinePeerMsg)
+	require.True(t, ok)
+	require.False(t, q.sparePermanent)
+}
+
 // TestSendTransactionOutcomeProperty checks, for any mix of peer behaviors,
 // that the broadcast verdict depends only on the peers that asked for the
 // transaction: it is Invalid exactly when every one of them rejected it as
