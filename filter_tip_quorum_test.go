@@ -372,6 +372,14 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 		return out
 	}
 
+	held := func(departed map[string]time.Time) []string {
+		out := make([]string, 0, len(departed))
+		for addr := range departed {
+			out = append(out, addr)
+		}
+		return out
+	}
+
 	start := time.Now()
 	at := start.Add
 	departed := make(map[string]time.Time)
@@ -382,6 +390,7 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 		departed, all, []cfHeaderPeer{a}, only("a"), at(0),
 	)
 	require.Equal(t, 2, need)
+	require.ElementsMatch(t, []string{"b", "c"}, held(departed))
 
 	// The next round only reaches a, and b and c still count.
 	need = cfHeaderQuorum(
@@ -389,6 +398,7 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 		at(time.Second),
 	)
 	require.Equal(t, 2, need)
+	require.ElementsMatch(t, []string{"b", "c"}, held(departed))
 
 	// b comes back on a new connection, is asked, and stays silent, so it
 	// no longer counts. c still does.
@@ -398,7 +408,7 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 		only("a"), at(2*time.Second),
 	)
 	require.Equal(t, 2, need)
-	require.NotContains(t, departed, "b")
+	require.ElementsMatch(t, []string{"c"}, held(departed))
 
 	// a leaves too, while b2 answers. a and c count with b.
 	need = cfHeaderQuorum(
@@ -406,6 +416,7 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 		only("b"), at(3*time.Second),
 	)
 	require.Equal(t, 2, need)
+	require.ElementsMatch(t, []string{"a", "c"}, held(departed))
 
 	// Once the hold passes for c but not for a, only a and b count.
 	need = cfHeaderQuorum(
@@ -413,7 +424,7 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 		at(cfHeaderQuorumHold+time.Second),
 	)
 	require.Equal(t, 2, need)
-	require.NotContains(t, departed, "c")
+	require.ElementsMatch(t, []string{"a"}, held(departed))
 
 	// And once it passes for a, b answers alone.
 	need = cfHeaderQuorum(
@@ -422,4 +433,27 @@ func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 	)
 	require.Equal(t, 1, need)
 	require.Empty(t, departed)
+}
+
+// TestUnresponsivePeerCountsTowardQuorum checks that a peer we disconnect for
+// not answering a filter query during mismatch resolution counts toward the
+// next round's quorum, so the peer it disagreed with can't meet the quorum
+// alone once it's gone.
+func TestUnresponsivePeerCountsTowardQuorum(t *testing.T) {
+	t.Parallel()
+
+	noBan := func(string, banman.Reason) error { return nil }
+	c := &cfHeaderSync{cfg: &blockManagerCfg{
+		BanPeer:        noBan,
+		DisconnectPeer: func(string) error { return nil },
+	}}
+	c.banAndDisconnect(nil, []string{"honest"}, banman.InvalidFilterHeader)
+
+	other := cfHeaderPeer{addr: "other", id: 1}
+	need := cfHeaderQuorum(
+		c.departedPeers(), []cfHeaderPeer{other},
+		[]cfHeaderPeer{other}, map[string]struct{}{"other": {}},
+		time.Now(),
+	)
+	require.Equal(t, 2, need)
 }
