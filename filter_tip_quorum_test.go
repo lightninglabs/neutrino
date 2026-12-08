@@ -457,3 +457,116 @@ func TestUnresponsivePeerCountsTowardQuorum(t *testing.T) {
 	)
 	require.Equal(t, 2, need)
 }
+
+// TestUncheckpointedQuorumCountsPeersGoneBetweenRounds has three peers agree
+// on the next filter header, which gets written, and then two of them
+// disconnect before the next block's round starts. The peer left serves a
+// filter hash only it vouches for, which must not be written: the peers that
+// were there in the last round still count, even though they answered it and
+// left between rounds.
+func TestUncheckpointedQuorumCountsPeersGoneBetweenRounds(t *testing.T) {
+	t.Parallel()
+
+	bm, hdrStore, cfStore, err := setupBlockManager(t)
+	require.NoError(t, err)
+
+	genesisBlockHeader, _, err := hdrStore.ChainTip()
+	require.NoError(t, err)
+	genesisFilterHeader, _, err := cfStore.ChainTip()
+	require.NoError(t, err)
+	headers, err := generateHeaders(
+		genesisBlockHeader, genesisFilterHeader, nil,
+	)
+	require.NoError(t, err)
+
+	const blockTip, filterTip = 6, 5
+	require.NoError(t, hdrStore.WriteHeaders(
+		headers.blockHeaders[1:blockTip+1]...,
+	))
+	require.NoError(t, cfStore.WriteHeaders(
+		headers.cfHeaders[1:filterTip+1]...,
+	))
+	require.NoError(t, bm.ResetHeaderState())
+
+	// All three peers are connected for the first round, and only the
+	// first is left after it.
+	var (
+		mu     sync.Mutex
+		second bool
+	)
+	all := []cfHeaderPeer{
+		{addr: quorumPeerAddr(0), id: 1},
+		{addr: quorumPeerAddr(1), id: 2},
+		{addr: quorumPeerAddr(2), id: 3},
+	}
+	bm.cfg.CFHeaderPeers = func() []cfHeaderPeer {
+		mu.Lock()
+		defer mu.Unlock()
+		if second {
+			return all[:1]
+		}
+		return all
+	}
+	bm.cfg.BanPeer = func(string, banman.Reason) error { return nil }
+	bm.cfg.DisconnectPeer = func(string) error { return nil }
+
+	go func() {
+		for {
+			select {
+			case <-bm.blockNtfnChan:
+			case <-bm.quit:
+				return
+			}
+		}
+	}()
+	bm.startBlockHandler()
+	t.Cleanup(func() { require.NoError(t, bm.Stop()) })
+
+	// Every peer serves the same filter hash for block six, so it's
+	// written.
+	agreed := chainhash.Hash{0xa6}
+	first := &wire.MsgCFHeaders{
+		FilterType:       wire.GCSFilterRegular,
+		StopHash:         headers.blockHeaders[blockTip].BlockHash(),
+		PrevFilterHeader: headers.cfHeaders[filterTip].FilterHash,
+		FilterHashes:     []*chainhash.Hash{&agreed},
+	}
+	scripts := make(map[string][]wire.Message)
+	for _, peer := range all {
+		scripts[peer.addr] = []wire.Message{first}
+	}
+	bm.cfg.Broadcaster = newScriptedBroadcaster(scripts)
+	require.NoError(t, bm.cfSync.getUncheckpointedCFHeaders(
+		wire.GCSFilterRegular,
+	))
+	written, height, err := cfStore.ChainTip()
+	require.NoError(t, err)
+	require.Equal(t, uint32(blockTip), height)
+
+	// Block seven arrives, and two of the peers are gone.
+	require.NoError(t, hdrStore.WriteHeaders(
+		headers.blockHeaders[blockTip+1],
+	))
+	next := headers.blockHeaders[blockTip+1].BlockHeader
+	bm.tipFeed.SetBlockTip(blockTip+1, next.BlockHash(), next.Timestamp)
+	mu.Lock()
+	second = true
+	mu.Unlock()
+
+	forged := chainhash.Hash{0xf0}
+	lone := &wire.MsgCFHeaders{
+		FilterType:       wire.GCSFilterRegular,
+		StopHash:         next.BlockHash(),
+		PrevFilterHeader: *written,
+		FilterHashes:     []*chainhash.Hash{&forged},
+	}
+	bm.cfg.Broadcaster = newScriptedBroadcaster(
+		map[string][]wire.Message{quorumPeerAddr(0): {lone}},
+	)
+	err = bm.cfSync.getUncheckpointedCFHeaders(wire.GCSFilterRegular)
+	require.ErrorContains(t, err, "need 2")
+
+	_, height, err = cfStore.ChainTip()
+	require.NoError(t, err)
+	require.Equal(t, uint32(blockTip), height)
+}
