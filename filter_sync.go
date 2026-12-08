@@ -60,6 +60,13 @@ type cfHeaderSync struct {
 	// quitCtx is cancelled on shutdown, so a pending chain store request
 	// returns at once.
 	quitCtx context.Context
+
+	// quorumStop and quorumNeed record the quorum the last uncheckpointed
+	// cfheaders round required and the stop block it was for, so a retry
+	// for the same block never needs fewer agreeing peers. They're only
+	// touched by the filter sync goroutine.
+	quorumStop chainhash.Hash
+	quorumNeed int
 }
 
 // filterSyncLoop runs regular filter header sync. It must be run as a
@@ -244,8 +251,18 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 		answered[peer] = struct{}{}
 	}
 
+	// Work out how many agreeing replies we need now, while the set of
+	// peers still reflects the round. Nothing checks these headers after
+	// we write them, so we only write once a majority of the peers that
+	// can answer stand behind them. Otherwise whichever peer answered
+	// first would decide our filter tip on its own.
+	need, silent := cfHeaderQuorum(
+		asked, c.cfg.cfHeaderPeers(), answered, snapshot.StopHeight,
+	)
+	need = c.holdQuorum(snapshot.StopHash, need)
+
 	// Ban any peer that responds with the wrong prev filter header, as
-	// long as some other peer shows that our tip is right.
+	// long as more peers agree with our tip than disagree.
 	wrong, err := checkPrevFilterHeaders(headers, filterTip, filtHeight)
 	if errors.Is(err, errStoreDisagreesWithPeers) {
 		// The Syncer retries this quietly, so say it once here where
@@ -273,13 +290,7 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 		return err
 	}
 
-	// Every reply left now agrees. Nothing checks these headers later,
-	// so we only write them once a majority of the peers that can answer
-	// stand behind them. Otherwise whichever peer answered first would
-	// decide our filter tip on its own.
-	need, silent := cfHeaderQuorum(
-		asked, c.cfg.cfHeaderPeers(), answered, snapshot.StopHeight,
-	)
+	// Every reply left now agrees, and we need enough of them.
 	if len(headers) < need {
 		// Peers that claim the stop block but never answered are
 		// disconnected without a ban, so silent peers can't hold the
@@ -1528,6 +1539,20 @@ func cfHeaderQuorum(before, after []cfHeaderPeer,
 	}
 
 	return counted/2 + 1, silent
+}
+
+// holdQuorum returns the quorum to require for uncheckpointed cfheaders ending
+// at stopHash: the larger of need and any quorum an earlier round for the same
+// stop block required. A failed round can disconnect the peers that raised the
+// quorum, some on their own and some by us, and a retry must not then accept
+// what that round refused from whoever is left. A new stop block starts afresh.
+func (c *cfHeaderSync) holdQuorum(stopHash chainhash.Hash, need int) int {
+	if stopHash == c.quorumStop {
+		need = max(need, c.quorumNeed)
+	}
+	c.quorumStop, c.quorumNeed = stopHash, need
+
+	return need
 }
 
 // cfHeaderPeers returns the peers a Broadcast is about to go to, or nil if the

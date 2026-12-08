@@ -155,6 +155,93 @@ func testUncheckpointedNeedsQuorum(t *testing.T, silentHeight int32,
 	require.Equal(t, headers.cfHeaders[filterTip].FilterHash, *tip)
 }
 
+// TestUncheckpointedQuorumHoldsAcrossRetries has the other peers disconnect
+// during a round in which only one peer answers, so that round needs two
+// agreeing replies and fails. When the round is retried for the same stop
+// block, the lone peer is all that's left, and its reply must still not be
+// written: the retry has to keep the quorum the first round required.
+func TestUncheckpointedQuorumHoldsAcrossRetries(t *testing.T) {
+	t.Parallel()
+
+	bm, hdrStore, cfStore, err := setupBlockManager(t)
+	require.NoError(t, err)
+
+	genesisBlockHeader, _, err := hdrStore.ChainTip()
+	require.NoError(t, err)
+	genesisFilterHeader, _, err := cfStore.ChainTip()
+	require.NoError(t, err)
+	headers, err := generateHeaders(
+		genesisBlockHeader, genesisFilterHeader, nil,
+	)
+	require.NoError(t, err)
+
+	const blockTip, filterTip = 6, 5
+	require.NoError(t, hdrStore.WriteHeaders(
+		headers.blockHeaders[1:blockTip+1]...,
+	))
+	require.NoError(t, cfStore.WriteHeaders(
+		headers.cfHeaders[1:filterTip+1]...,
+	))
+	require.NoError(t, bm.ResetHeaderState())
+
+	forged := chainhash.Hash{0xf0}
+	lone := &wire.MsgCFHeaders{
+		FilterType:       wire.GCSFilterRegular,
+		StopHash:         headers.blockHeaders[blockTip].BlockHash(),
+		PrevFilterHeader: headers.cfHeaders[filterTip].FilterHash,
+		FilterHashes:     []*chainhash.Hash{&forged},
+	}
+
+	// The first time we note who to ask, three peers are connected. The
+	// other two are gone by the time the round ends, and stay gone.
+	var (
+		mu    sync.Mutex
+		calls int
+	)
+	all := []cfHeaderPeer{
+		{addr: quorumPeerAddr(0), height: blockTip},
+		{addr: quorumPeerAddr(1), height: blockTip},
+		{addr: quorumPeerAddr(2), height: blockTip},
+	}
+	bm.cfg.CFHeaderPeers = func() []cfHeaderPeer {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return all
+		}
+		return all[:1]
+	}
+	bm.cfg.BanPeer = func(string, banman.Reason) error { return nil }
+	bm.cfg.DisconnectPeer = func(string) error { return nil }
+
+	go func() {
+		for {
+			select {
+			case <-bm.blockNtfnChan:
+			case <-bm.quit:
+				return
+			}
+		}
+	}()
+	bm.startBlockHandler()
+	t.Cleanup(func() { require.NoError(t, bm.Stop()) })
+
+	for round := 0; round < 2; round++ {
+		bm.cfg.Broadcaster = newScriptedBroadcaster(
+			map[string][]wire.Message{quorumPeerAddr(0): {lone}},
+		)
+		err := bm.cfSync.getUncheckpointedCFHeaders(
+			wire.GCSFilterRegular,
+		)
+		require.ErrorContains(t, err, "need 2", "round %d", round)
+
+		_, height, err := cfStore.ChainTip()
+		require.NoError(t, err)
+		require.Equal(t, uint32(filterTip), height, "round %d", round)
+	}
+}
+
 // TestCFHeaderQuorum checks the quorum rule for any set of peers: a peer that
 // answered or disconnected always counts, a peer still connected counts only
 // if it announced the stop block, only counted peers that didn't answer are
