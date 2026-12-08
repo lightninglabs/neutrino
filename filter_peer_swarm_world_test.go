@@ -719,9 +719,13 @@ func (w *cfhWorld) afterDropLocked(p *cfhPeer, id int32,
 		w.connectLocked(p)
 
 	default:
+		// The drop is often what ends a round, so production starts
+		// its timers at this instant too. The redial gets the peer's
+		// own offset, so it never lands on one of those timers.
 		p.returns++
 		ret := p.returns
-		w.scheduleLocked(time.Now().Add(down), func() {
+		at := time.Now().Add(down + w.offset(p) + 250)
+		w.scheduleLocked(at, func() {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			if p.returns == ret {

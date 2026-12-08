@@ -74,6 +74,10 @@ var cfhRegressionSeeds = []string{
 	// Production bans two byzantine peers in one effect, in map order,
 	// which the world used to log in that order.
 	"ee0f38f06666889c91c902b7cb",
+
+	// A peer comes back from a leave at the same instant a round it
+	// started times out, so the two used to race.
+	"5826591439302132d46337433043595a62426b6b586b276b6b6b",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.
