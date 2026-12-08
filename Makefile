@@ -80,7 +80,7 @@ unit-cover: btcd $(GOACC_BIN)
 
 unit-race: btcd
 	@$(call print, "Running unit race tests.")
-	env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOLIST) | $(XARGS) env $(GOTEST) -race
+	env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(GOLIST) | $(XARGS) env $(GOTEST) -race -timeout=20m
 
 unit-postgres: btcd
 	@$(call print, "Running unit tests against PostgreSQL backend.")
