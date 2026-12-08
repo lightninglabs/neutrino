@@ -16,25 +16,32 @@ func (d *dispatcher) dispatchOwnedWork() bool {
 			continue
 		}
 
-		// Quarantined and hard cooled down peers are skipped. Their
-		// unstarted work was already returned to the global queue the
-		// moment they got into that state.
-		if now.Before(worker.quarantine) ||
-			now.Before(worker.hardCooldown) {
-
+		// Hard cooled down peers are skipped. Their unstarted work was
+		// already returned to the global queue the moment they got
+		// into that state.
+		if now.Before(worker.hardCooldown) {
 			continue
 		}
 
-		// A peer in soft cooldown may only finish the work it already
-		// owns, and must not go looking for more.
-		if now.Before(worker.cooldown) && len(worker.localWork) == 0 {
+		// A quarantined peer, or one in soft cooldown, may only run
+		// the work it owns, and must not go looking for more. A
+		// quarantined peer's work was returned to the global queue
+		// when it was quarantined, so any it owns now was given to it
+		// as the last resort for a job no other peer could take.
+		if (now.Before(worker.quarantine) ||
+			now.Before(worker.cooldown)) &&
+			len(worker.localWork) == 0 {
+
 			continue
 		}
 
 		// An idle peer with nothing queued tries to steal from the
-		// most loaded one.
+		// most loaded one, unless it is quarantined or cooling down.
+		// The work such a peer owned may all have been canceled.
 		d.dropCanceledLocalWork(worker)
-		if len(worker.localWork) == 0 {
+		restricted := now.Before(worker.quarantine) ||
+			now.Before(worker.cooldown)
+		if len(worker.localWork) == 0 && !restricted {
 			d.stealFor(peerID)
 		}
 
@@ -240,19 +247,21 @@ func (d *dispatcher) assignQueuedWork() bool {
 		return true
 	}
 
-	blocked, softAvoid := d.blockedPeersFor(next)
+	blocked, softAvoid, quarantined := d.blockedPeersFor(next)
 
-	return d.assignToPeer(next, batchNum, blocked, softAvoid)
+	return d.assignToPeer(next, batchNum, blocked, softAvoid, quarantined)
 }
 
 // blockedPeersFor returns the peers that must not be given the job right now,
-// and the subset of them that are only avoided because they are in soft
-// cooldown.
+// the subset of them that are only avoided because they are in soft
+// cooldown, and the subset that are only avoided because they are
+// quarantined.
 func (d *dispatcher) blockedPeersFor(job *queryJob) (map[string]struct{},
-	map[string]struct{}) {
+	map[string]struct{}, map[string]struct{}) {
 
 	blocked := make(map[string]struct{})
 	softAvoid := make(map[string]struct{})
+	quarantined := make(map[string]struct{})
 
 	// Peers that already failed this job are only avoided as long as some
 	// other peer is left to try.
@@ -274,14 +283,21 @@ func (d *dispatcher) blockedPeersFor(job *queryJob) (map[string]struct{},
 		blocked[peer] = struct{}{}
 	}
 
-	// Quarantined and hard cooled down peers are never used, while peers
-	// in soft cooldown are used as a last resort.
+	// Hard cooled down peers are never used. Peers in soft cooldown are
+	// used as a last resort, and quarantined peers only after them. A
+	// quarantine must not leave a job with no peer at all: with a single
+	// peer, which a node told to connect only to its own full node has,
+	// it would stop every query for the whole quarantine, even once the
+	// peer answers again. Used as the last resort, the peer gets the
+	// job, and its first answer lifts the quarantine.
 	now := time.Now()
 	for peer, worker := range d.workers {
 		switch {
-		case now.Before(worker.quarantine),
-			now.Before(worker.hardCooldown):
+		case now.Before(worker.hardCooldown):
+			blocked[peer] = struct{}{}
 
+		case now.Before(worker.quarantine):
+			quarantined[peer] = struct{}{}
 			blocked[peer] = struct{}{}
 
 		case now.Before(worker.cooldown):
@@ -290,21 +306,25 @@ func (d *dispatcher) blockedPeersFor(job *queryJob) (map[string]struct{},
 		}
 	}
 
-	return blocked, softAvoid
+	return blocked, softAvoid, quarantined
 }
 
 // assignToPeer asks the scheduler which peer should own the job, and queues it
-// there. If no peer qualifies, peers in soft cooldown are tried before giving
-// up. It reports whether the job was assigned.
+// there. If no peer qualifies, peers in soft cooldown are tried, and then
+// quarantined peers, before giving up. It reports whether the job was
+// assigned.
 func (d *dispatcher) assignToPeer(job *queryJob, batchNum uint64,
-	blocked, softAvoid map[string]struct{}) bool {
+	blocked, softAvoid, quarantined map[string]struct{}) bool {
 
 	avoidingCooldown := len(softAvoid) > 0
+	avoidingQuarantine := len(quarantined) > 0
 	ignoreCooldown := false
+	ignoreQuarantine := false
 	for {
 		avoid := d.syncPeers(syncOpts{
-			blocked:        blocked,
-			ignoreCooldown: ignoreCooldown,
+			blocked:          blocked,
+			ignoreCooldown:   ignoreCooldown,
+			ignoreQuarantine: ignoreQuarantine,
 		})
 		assignment, ok := d.sched.AssignLocalTask(querysync.Task{
 			ID:         querysync.TaskID(job.index),
@@ -320,6 +340,24 @@ func (d *dispatcher) assignToPeer(job *queryJob, batchNum uint64,
 				}
 				avoidingCooldown = false
 				ignoreCooldown = true
+
+				continue
+			}
+
+			// A peer that is merely full is not blocked, and its
+			// next result brings us back here, so quarantined
+			// peers are only used when every peer is blocked.
+			if avoidingQuarantine && d.allBlocked(blocked) {
+				for peer := range quarantined {
+					delete(blocked, peer)
+				}
+				avoidingQuarantine = false
+
+				// A quarantined peer may also be in soft
+				// cooldown, from a failure that didn't time
+				// out, and must not be skipped for it here.
+				ignoreCooldown = true
+				ignoreQuarantine = true
 
 				continue
 			}
@@ -342,6 +380,17 @@ func (d *dispatcher) assignToPeer(job *queryJob, batchNum uint64,
 
 		return true
 	}
+}
+
+// allBlocked reports whether every worker is in the blocked set.
+func (d *dispatcher) allBlocked(blocked map[string]struct{}) bool {
+	for peer := range d.workers {
+		if _, ok := blocked[peer]; !ok {
+			return false
+		}
+	}
+
+	return true
 }
 
 // queueLocally moves a job from the global queue to the end of a worker's

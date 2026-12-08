@@ -134,8 +134,9 @@ func (m *peerModel) check(t require.TestingT) {
 }
 
 // TestPermanentPeerProperties runs random sequences of adding, removing and
-// quarantining peers, under every form of their address, while their dials
-// succeed, fail and drop, and checks that a removed peer isn't dialed again,
+// quarantining peers, under every form of their address, and of reporting
+// permanent ones as unresponsive to queries, while their dials succeed, fail
+// and drop, and checks that a removed peer isn't dialed again,
 // that a quarantined one isn't dialed while that lasts, that there's at most
 // one peer per address, that the outbound group count matches the
 // connections we hold, that every permanent peer ends up connected
@@ -288,6 +289,35 @@ func TestPermanentPeerProperties(t *testing.T) {
 						end:   end,
 					},
 				)
+			},
+
+			// The query work manager reports a permanent peer
+			// that keeps failing to answer, which it may do just
+			// after the peer dropped, since a disconnect counts as
+			// a failure to answer. It must not be quarantined for
+			// it: with ConnectPeers it may be the only peer, and a
+			// quarantine would refuse its redials for far longer
+			// than the checks wait for it to reconnect. This holds
+			// by address, even for a peer we found ourselves and
+			// were then told to keep.
+			//
+			// onPeerUnresponsive hands the message off without
+			// waiting, so we send it ourselves, and wait for the
+			// peer handler to be past it before the next step.
+			"unresponsive": func(t *rapid.T) {
+				addr := drawAddr(t)
+				if !m.permanent[addr] {
+					return
+				}
+
+				s.query <- quarantinePeerMsg{
+					addr: addr,
+					until: time.Now().Add(
+						unresponsivePeerQuarantine,
+					),
+					sparePermanent: true,
+				}
+				s.ConnectedCount()
 			},
 
 			"drop": func(t *rapid.T) {

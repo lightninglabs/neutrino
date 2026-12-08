@@ -121,6 +121,7 @@ func startWorkManager(
 	numWorkers int,
 	trace *querysync.TraceRecorder,
 	events querysync.SchedulerEventSink,
+	tweaks ...func(*Config),
 ) (WorkManager, []*mockWorker) {
 
 	t.Helper()
@@ -132,7 +133,7 @@ func startWorkManager(
 		return i < j
 	})
 
-	wm := NewWorkManager(&Config{
+	cfg := &Config{
 		ConnectedPeers: func() (<-chan Peer, func(), error) {
 			return peerChan, func() {}, nil
 		},
@@ -149,7 +150,11 @@ func startWorkManager(
 		Ranking:         ranking,
 		SchedulerTrace:  trace,
 		SchedulerEvents: events,
-	})
+	}
+	for _, tweak := range tweaks {
+		tweak(cfg)
+	}
+	wm := NewWorkManager(cfg)
 
 	require.NoError(t, wm.Start())
 
