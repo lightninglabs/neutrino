@@ -105,6 +105,7 @@ func (a *RescanActor) handleContinuation() fn.Result[RescanActorResp] {
 		if err != nil {
 			return a.stepFailed(err)
 		}
+		a.storeRetries = 0
 
 		if !a.dispatchOutbox(outbox) {
 			return fn.Ok[RescanActorResp](&rescanActorAck{})
@@ -130,14 +131,34 @@ func (a *RescanActor) stepFailed(err error) fn.Result[RescanActorResp] {
 	}
 
 	// A shutdown and a failed header store read end the rescan, as they
-	// ended the legacy loop. Fetch and filter failures are retried.
-	var storeErr *HeaderStoreError
+	// ended the legacy loop. Fetch and filter failures are retried, and so
+	// is a missing header or a store timeout, but only maxStoreRetries
+	// times in a row: one that outlasts that, such as a header file cut
+	// short by a crash, won't clear on its own.
+	var (
+		storeErr  *HeaderStoreError
+		transient *transientStoreError
+	)
 	switch {
 	case a.cfg.ErrShutdown != nil && errors.Is(err, a.cfg.ErrShutdown):
 		return a.endWith(a.cfg.ErrShutdown)
 
 	case errors.As(err, &storeErr):
 		return a.endWith(err)
+
+	case errors.As(err, &transient):
+		a.storeRetries++
+		if a.storeRetries > maxStoreRetries {
+			return a.endWith(&HeaderStoreError{Err: fmt.Errorf(
+				"still failing after %d retries: %w",
+				maxStoreRetries, transient.err,
+			)})
+		}
+
+	default:
+		// The store reads of this step succeeded, so the run of
+		// store failures is over.
+		a.storeRetries = 0
 	}
 
 	log.Warnf("RescanActor: error processing next block: %v, "+

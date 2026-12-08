@@ -155,7 +155,10 @@ type ActorConfig struct {
 	// Syncing or Rewinding step fails, which the actor retries on its own
 	// after RetryInterval, and once for the error that ends the rescan:
 	// a failed block subscription, the ErrShutdown error, or a
-	// HeaderStoreError. The rescan has then stopped in StateTerminal. A
+	// HeaderStoreError. A missing header or a header store timeout is
+	// retried like a failed step, and becomes a HeaderStoreError once
+	// maxStoreRetries steps in a row have failed on one. The rescan has
+	// then stopped in StateTerminal. A
 	// step that Stop cancelled is not reported. Like the callbacks, it
 	// runs on the actor goroutine.
 	OnError func(err error)
@@ -207,6 +210,11 @@ type RescanActor struct {
 	// and the extra ones fire early on whatever state the FSM is in by
 	// then. Only the actor goroutine touches it.
 	retryPending bool
+
+	// storeRetries counts the steps in a row that failed on a header
+	// store read the actor retries. A step that succeeds resets it. Only
+	// the actor goroutine touches it.
+	storeRetries int
 
 	// requests counts the AddWatchAddrs and CurrentState calls in flight.
 	// A syncing or rewinding turn ends its batch early while it is not
