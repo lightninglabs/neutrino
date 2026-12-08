@@ -90,7 +90,10 @@ const (
 	// previous filter headers, filters and checkpoints.
 	cfhForge cfhFault = 1 << iota
 
-	// cfhSilent lets byzantine peers stay connected and never answer.
+	// cfhSilent lets byzantine peers stay connected and never answer,
+	// and honest peers miss the filter query that follows cfheaders
+	// they answered, drawing on their budget. An honest peer that
+	// answered cfheaders has the block, so that isn't lag.
 	cfhSilent
 
 	// cfhDisconnect lets peers disconnect without answering. Honest

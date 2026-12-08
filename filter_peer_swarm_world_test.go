@@ -66,10 +66,15 @@ const (
 
 	// cfhStayDown is a peer that is down staying down.
 	cfhStayDown
+
+	// cfhSkipFilter answers every request but a filter query. Only
+	// honest peers do, for a block they served cfheaders for.
+	cfhSkipFilter
 )
 
 var cfhActionNames = []string{
 	"answer", "forge", "silent", "leave", "rejoin", "late", "down",
+	"skipfilter",
 }
 
 // cfhAction is what a peer does in one broadcast, and when.
@@ -97,7 +102,7 @@ func (a cfhAction) String() string {
 	case cfhLeave:
 		return fmt.Sprintf("%s@%v+%v", name, a.delay, a.down)
 
-	case cfhStaySilent, cfhStayDown:
+	case cfhStaySilent, cfhStayDown, cfhSkipFilter:
 		return name
 	}
 
@@ -175,6 +180,11 @@ func (c *cfhConn) QueueMessageWithEncoding(msg wire.Message,
 	switch p.action.kind {
 	case cfhStaySilent, cfhLeave, cfhRejoin, cfhStayDown:
 		return
+
+	case cfhSkipFilter:
+		if _, ok := msg.(*wire.MsgGetCFilters); ok {
+			return
+		}
 	}
 
 	reply := w.reply(p, msg)
@@ -433,10 +443,13 @@ func (w *cfhWorld) extendOp() (byte, bool) {
 	return w.nextOpLocked()
 }
 
-// decideLocked turns an op into what peer p does in the next broadcast. The
-// low three bits pick the action and the rest its timing and variant. An op
-// whose fault class is off, or whose honest budget ran out, answers.
-func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed bool) cfhAction {
+// decideLocked turns an op into what peer p does in the next broadcast, which
+// is the uncheckpointed cfheaders one if cfheaders is set. The low three bits
+// pick the action and the rest its timing and variant. An op whose fault class
+// is off, or whose honest budget ran out, answers.
+func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed,
+	cfheaders bool) cfhAction {
+
 	arg := op >> 3
 	answer := cfhAction{
 		kind:  cfhAnswer,
@@ -474,6 +487,15 @@ func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed bool) cfhAction {
 	case 3:
 		if !p.honest && w.enabled(cfhSilent) {
 			return cfhAction{kind: cfhStaySilent}
+		}
+
+		// An honest peer can fail to answer the filter query that
+		// follows cfheaders it answered. It has the block, so this
+		// isn't lag, and production drops it for not answering.
+		if p.honest && !cfheaders && w.enabled(cfhSilent) &&
+			w.spendLocked(p) {
+
+			return cfhAction{kind: cfhSkipFilter}
 		}
 		if p.honest && w.enabled(cfhLag) && w.lag > 0 {
 			w.lag--
@@ -543,7 +565,9 @@ func (w *cfhWorld) planLocked(kind string) []*cfhPeer {
 			continue
 		}
 		op, fromSeed := w.nextOpLocked()
-		p.action = w.decideLocked(p, op, fromSeed)
+		p.action = w.decideLocked(
+			p, op, fromSeed, kind == "cfheaders",
+		)
 		actions = append(actions, fmt.Sprintf("%d:%v", p.slot,
 			p.action))
 
