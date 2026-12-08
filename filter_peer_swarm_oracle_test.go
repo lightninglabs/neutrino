@@ -12,6 +12,8 @@ import (
 // check runs every safety invariant.
 func (r *cfhRun) check() {
 	r.filterOnHonestChain()
+	r.honestNeverBanned()
+	r.publishedMatchesDurable()
 }
 
 // filterOnHonestChain checks that every filter header in the store is the
@@ -45,6 +47,42 @@ func (r *cfhRun) filterOnHonestChain() {
 		}
 	}
 	r.checked = tip
+}
+
+// honestNeverBanned checks that only byzantine peers were banned. An honest
+// peer may be disconnected for not answering, but a ban takes it away for
+// good, which leaves the byzantine peers a larger share.
+func (r *cfhRun) honestNeverBanned() {
+	r.world.mu.Lock()
+	defer r.world.mu.Unlock()
+
+	for _, p := range r.world.peers {
+		if p.banned && p.honest {
+			r.fail("honestNeverBanned", "honest peer %d (%s) "+
+				"banned", p.slot, p.addr)
+			return
+		}
+	}
+}
+
+// publishedMatchesDurable checks that, between effects, the filter tip the
+// tip feed publishes is the durable one.
+func (r *cfhRun) publishedMatchesDurable() {
+	tips := r.bm.tipFeed.Snapshot()
+	_, height, err := r.filters.ChainTip()
+	if err != nil {
+		r.fail("publishedMatchesDurable", "%v", err)
+		return
+	}
+	if tips.FilterHeight != height {
+		r.fail("publishedMatchesDurable", "published filter tip %d, "+
+			"durable %d", tips.FilterHeight, height)
+		return
+	}
+	if tips.FilterHash != r.fx.blocks[height].BlockHash() {
+		r.fail("publishedMatchesDurable", "published filter tip "+
+			"%d names block %v", height, tips.FilterHash)
+	}
 }
 
 // checkCheckpoints checks that checkpoints the Syncer settled on are the
