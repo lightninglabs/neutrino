@@ -63,10 +63,19 @@ var cfhCorpus = []string{
 	"c835f7034de38d0493a84ad76dec3640bcd3a78a4b",
 }
 
-// cfhSeeds returns the corpus.
+// cfhRegressionSeeds are seeds that found a bug, each kept with its mode.
+var cfhRegressionSeeds = []string{
+	// Two honest peers reconnect during the checkpoint round while a
+	// byzantine peer answers alone with a forged checkpoint, which the
+	// Syncer used to settle on.
+	"7b4b6ae57d157d04f88c67340adea0e5e2d14756c91587f211c49b888cbf" +
+		"e2f427f774b500c25b1275bc5f1dd81a890e",
+}
+
+// cfhSeeds returns the corpus plus every regression seed.
 func cfhSeeds(t testing.TB) [][]byte {
 	var seeds [][]byte
-	for _, encoded := range cfhCorpus {
+	for _, encoded := range append(cfhCorpus, cfhRegressionSeeds...) {
 		seed, err := hex.DecodeString(encoded)
 		require.NoError(t, err)
 		seeds = append(seeds, seed)
@@ -75,8 +84,8 @@ func cfhSeeds(t testing.TB) [][]byte {
 	return seeds
 }
 
-// TestCFHeaderPeerSwarmDST runs every corpus seed twice and requires the
-// same result both times.
+// TestCFHeaderPeerSwarmDST runs every corpus and regression seed twice and
+// requires the same result both times.
 func TestCFHeaderPeerSwarmDST(t *testing.T) {
 	for _, seed := range cfhSeeds(t) {
 		t.Run(fmt.Sprintf("%x", seed), func(t *testing.T) {
@@ -159,4 +168,25 @@ func FuzzCFHeaderPeerSwarmDST(f *testing.F) {
 			require.Equal(t, first, runCFHSwarm(t, seed))
 		}
 	})
+}
+
+// cfhLagSeed turns on honest lag. One honest peer is down and the other
+// lacks the new block, so the byzantine peer is the only one that answers,
+// and the quorum lets its forged filter header through.
+const cfhLagSeed = "c2c5a7c770b7639f78465e99855779c7c817660c116860773a5d8e77" +
+	"a0e6910e14f1bc564e987fca7e7f4f6ca377427b47d551ac88bbf9bc067549cd" +
+	"75b4f9"
+
+// TestCFHeaderPeerSwarmHonestLag shows that the swarm finds the residual the
+// quorum leaves open when its lag class is on: if no honest peer has a block
+// when we ask for it, a byzantine reply is written. The default swarm keeps
+// the class off so it can find everything else.
+func TestCFHeaderPeerSwarmHonestLag(t *testing.T) {
+	seed, err := hex.DecodeString(cfhLagSeed)
+	require.NoError(t, err)
+	require.NotZero(t, decodeCFHSeed(seed).faults&cfhLag)
+
+	result := runCFHSwarm(t, seed)
+	require.Contains(t, result.Failure, "filterOnHonestChain",
+		result.describe(seed))
 }

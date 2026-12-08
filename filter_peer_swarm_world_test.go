@@ -566,7 +566,7 @@ func (w *cfhWorld) planLocked(kind string) []*cfhPeer {
 		}
 		op, fromSeed := w.nextOpLocked()
 		p.action = w.decideLocked(
-			p, op, fromSeed, kind == "cfheaders",
+			p, op, fromSeed, kind == "quorum",
 		)
 		actions = append(actions, fmt.Sprintf("%d:%v", p.slot,
 			p.action))
@@ -628,7 +628,7 @@ func (w *cfhWorld) cfHeaderPeers() []cfHeaderPeer {
 	var late []*cfhPeer
 	before := !w.cfhAfter
 	if before {
-		late = w.planLocked("cfheaders")
+		late = w.planLocked("quorum")
 		w.planned = true
 	}
 	w.cfhAfter = before
