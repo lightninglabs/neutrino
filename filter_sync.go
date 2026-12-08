@@ -947,14 +947,44 @@ func (c *cfHeaderSync) resolveConflict(
 
 	// Now we get all of the mismatched CFHeaders from peers, and check
 	// which ones are valid.
-	// TODO(halseth): check if peer serves headers that matches its
-	// checkpoints
 	startHeight := uint32(heightDiff) * wire.CFCheckptInterval
 	headers, numHeaders, err := c.getCFHeadersForAllPeers(
 		startHeight, fType,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	// A peer's cfheaders must reproduce the checkpoints it served. If they
+	// don't, the peer contradicted itself, and we ban it before comparing
+	// peers with each other. Otherwise it could serve a bad checkpoint
+	// with good cfheaders, or a bad PrevFilterHeader, and keep the
+	// conflict open without ever being blamed for it. A reply from a peer
+	// that served no checkpoints this round can't be held to any, so we
+	// leave it out of the comparison.
+	for peer, msg := range headers {
+		cps, ok := checkpoints[peer]
+		if !ok {
+			delete(headers, peer)
+			continue
+		}
+		consistent := servesOwnCheckpoints(
+			msg, cps, heightDiff, c.genesisHeader,
+		)
+		if consistent {
+			continue
+		}
+
+		log.Warnf("Banning peer=%v since its cfheaders don't match "+
+			"the checkpoints it served at index %d", peer,
+			heightDiff)
+
+		err := c.cfg.BanPeer(peer, banman.InvalidFilterHeaderCheckpoint)
+		if err != nil {
+			log.Errorf("Unable to ban peer %v: %v", peer, err)
+		}
+		delete(headers, peer)
+		delete(checkpoints, peer)
 	}
 
 	// Make sure we're working off the same baseline. Otherwise, we want to
@@ -1554,4 +1584,37 @@ func (cfg *blockManagerCfg) cfHeaderPeers() []cfHeaderPeer {
 	}
 
 	return cfg.CFHeaderPeers()
+}
+
+// servesOwnCheckpoints reports whether a cfheaders reply for the conflict at
+// checkpoint index k reproduces the checkpoints the same peer served. The reply
+// starts at the height of checkpoint k-1, or at the genesis block when k is
+// zero, so its first header must be that checkpoint, and the header one
+// interval later must be checkpoint k. A reply too short to reach checkpoint k
+// is only checked at its start.
+func servesOwnCheckpoints(msg *wire.MsgCFHeaders, cps []*chainhash.Hash,
+	k int, genesis chainhash.Hash) bool {
+
+	first := genesis
+	if k > 0 {
+		if k-1 >= len(cps) {
+			return false
+		}
+		first = *cps[k-1]
+	}
+
+	header := msg.PrevFilterHeader
+	for i, hash := range msg.FilterHashes {
+		header = chainhash.DoubleHashH(append(hash[:], header[:]...))
+
+		switch {
+		case i == 0 && header != first:
+			return false
+
+		case i == wire.CFCheckptInterval:
+			return k >= len(cps) || header == *cps[k]
+		}
+	}
+
+	return true
 }
