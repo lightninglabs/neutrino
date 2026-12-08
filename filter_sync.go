@@ -925,10 +925,13 @@ func (c *cfHeaderSync) resolveConflict(
 	// don't, the peer contradicted itself, and we ban it before comparing
 	// peers with each other. Otherwise it could serve a bad checkpoint
 	// with good cfheaders, or a bad PrevFilterHeader, and keep the
-	// conflict open without ever being blamed for it.
+	// conflict open without ever being blamed for it. A reply from a peer
+	// that served no checkpoints this round can't be held to any, so we
+	// leave it out of the comparison.
 	for peer, msg := range headers {
 		cps, ok := checkpoints[peer]
 		if !ok {
+			delete(headers, peer)
 			continue
 		}
 		consistent := servesOwnCheckpoints(

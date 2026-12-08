@@ -45,21 +45,28 @@ func TestResolveConflictBansSelfContradiction(t *testing.T) {
 		// badPrev makes the peer answer with a different
 		// PrevFilterHeader rather than the honest headers.
 		badPrev bool
+
+		// unchecked adds a third peer that served no checkpoints and
+		// answers with a different PrevFilterHeader too.
+		unchecked bool
 	}{
 		{name: "honest headers"},
 		{name: "wrong prev header", badPrev: true},
+		{name: "unchecked peer", badPrev: true, unchecked: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
 			testResolveConflictBansSelfContradiction(
-				t, test.badPrev,
+				t, test.badPrev, test.unchecked,
 			)
 		})
 	}
 }
 
-func testResolveConflictBansSelfContradiction(t *testing.T, badPrev bool) {
+func testResolveConflictBansSelfContradiction(t *testing.T, badPrev,
+	unchecked bool) {
+
 	bm, hdrStore, cfStore, err := setupBlockManager(t)
 	require.NoError(t, err)
 
@@ -95,9 +102,13 @@ func testResolveConflictBansSelfContradiction(t *testing.T, badPrev bool) {
 	}
 
 	const honestPeer, badPeer = "10.0.0.1:8333", "10.0.0.2:8333"
-	bm.cfg.Broadcaster = newScriptedBroadcaster(map[string][]wire.Message{
+	scripts := map[string][]wire.Message{
 		honestPeer: {honest}, badPeer: {reply},
-	})
+	}
+	if unchecked {
+		scripts["10.0.0.3:8333"] = []wire.Message{reply}
+	}
+	bm.cfg.Broadcaster = newScriptedBroadcaster(scripts)
 
 	var (
 		mu                   sync.Mutex
