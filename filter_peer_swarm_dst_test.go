@@ -475,7 +475,8 @@ type cfhRun struct {
 
 	// corruptHeight is the filter tip a corruptTip run starts at, and
 	// flagged is set once the cfheaders fetch or checkpoint conflict
-	// resolution reported the store disagreeing with the peers.
+	// resolution reported the store disagreeing with the peers during
+	// heal.
 	corruptHeight uint32
 	flagged       bool
 
@@ -707,19 +708,17 @@ func (r *cfhRun) step(effect filtersync.Effect) (filtersync.Event, bool) {
 	// A corrupted tip can't heal, so the run ends once the peers that
 	// healed have reported it.
 	if r.cfg.corruptTip && r.flagged && r.failure == "" {
-		if healing, _ := r.world.healing(); healing {
-			r.checkGoal()
-			return nil, true
-		}
+		r.checkGoal()
+		return nil, true
 	}
 
 	return event, false
 }
 
 // idle is called when the Syncer would wait for the block tip to move. While
-// ops are left and new blocks may arrive, it waits up to 15 seconds, extends
-// the chain and returns true. Otherwise the run is at its goal, which it checks, and it returns
-// false.
+// ops are left and new blocks may arrive, it waits up to 15 seconds,
+// extends the chain and returns true. Otherwise the run is at its goal, which
+// it checks, and it returns false.
 func (r *cfhRun) idle() bool {
 	op, ok := r.world.extendOp()
 	if ok {
@@ -786,18 +785,14 @@ func (r *cfhRun) observe(effect filtersync.Effect, event filtersync.Event) {
 		r.checkCheckpoints("resolve", e.Good)
 
 		// A corrupted tip at a checkpoint height is reported here.
-		if errors.Is(e.Err, errStoreDisagreesWithPeers) {
-			r.flagged = true
-		}
+		r.flag(e.Err)
 
 	case filtersync.CheckpointsFetched:
 		outcome = fmt.Sprintf("peers=%d", len(e.ByPeer))
 
 	case filtersync.UncheckpointedFetched:
 		outcome = fmt.Sprintf("err=%v", e.Err)
-		if errors.Is(e.Err, errStoreDisagreesWithPeers) {
-			r.flagged = true
-		}
+		r.flag(e.Err)
 
 	case filtersync.CheckpointedFetched:
 		outcome = fmt.Sprintf("err=%v", e.Err)
@@ -806,6 +801,18 @@ func (r *cfhRun) observe(effect filtersync.Effect, event filtersync.Event) {
 		outcome = fmt.Sprintf("height=%d err=%v", e.Height, e.Err)
 	}
 	r.world.endEffect(name, outcome)
+}
+
+// flag records a report of the store disagreeing with the peers, if err is one
+// and the run is healing. The goal of a corrupted-tip run is a report once the
+// peers healed, not one made while faults could still be in play.
+func (r *cfhRun) flag(err error) {
+	if !errors.Is(err, errStoreDisagreesWithPeers) {
+		return
+	}
+	if healing, _ := r.world.healing(); healing {
+		r.flagged = true
+	}
 }
 
 // fail records the first broken invariant.

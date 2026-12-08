@@ -78,18 +78,17 @@ var cfhRegressionSeeds = []string{
 
 	// A peer comes back from a leave at the same instant a round it
 	// started times out, so the two used to race.
-	"5826591439302132d46337433043595a62426b6b586b276b6b6b",
+	"2675faa5f1320728238a32422025f1f5c9cf674f41",
 
 	// An honest peer misses the follow-up query during checkpoint
 	// conflict resolution, and the byzantine peer left used to settle
 	// the conflict on its own forged list.
 	"ad6d4237222d3174307539387d38373263",
 
-	// With a corrupted filter tip, two honest peers answer a round and
-	// disconnect before the next one, which used to go to the byzantine
-	// peer left with a quorum of one and write its headers.
-	"c625e7d957a6dfdb2c4b139a958d403d8c817e8e52c8185dc89a67762a12a873" +
-		"14b89b61328fe57c893162484cd7d6329048e13a36eb6a3ceffd91",
+	// Two honest peers serve a round and disconnect before the next
+	// block's round, which used to go to the byzantine peer left with a
+	// quorum of one and write its headers.
+	"427521bbc0529ed833",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.
