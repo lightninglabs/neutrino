@@ -567,13 +567,27 @@ func (w *cfhWorld) planLocked(kind string) []*cfhPeer {
 	w.plans++
 	now := time.Now()
 
-	var late []*cfhPeer
-	var actions []string
+	var (
+		late           []*cfhPeer
+		actions        []string
+		shared         bool
+		sharedOp       byte
+		sharedFromSeed bool
+	)
 	for _, p := range w.peers {
 		if p.banned {
 			continue
 		}
-		op, fromSeed := w.nextOpLocked()
+
+		// Correlated honest peers all act on the op the first of them
+		// draws in this round.
+		op, fromSeed := sharedOp, sharedFromSeed
+		if !p.honest || !w.cfg.correlated || !shared {
+			op, fromSeed = w.nextOpLocked()
+		}
+		if p.honest && w.cfg.correlated && !shared {
+			shared, sharedOp, sharedFromSeed = true, op, fromSeed
+		}
 		p.action = w.decideLocked(
 			p, op, fromSeed, kind == "quorum",
 		)

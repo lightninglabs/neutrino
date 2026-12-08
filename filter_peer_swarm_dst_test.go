@@ -149,23 +149,28 @@ type cfhConfig struct {
 	honest    int
 	byzantine int
 	ops       []byte
+
+	// correlated makes every honest peer act on the same op in a round,
+	// as when one outage or partition hits all of them at once.
+	correlated bool
 }
 
-// decodeCFHSeed decodes a seed. Byte 0 picks the mode (bit 0), the number of
-// honest peers (bits 4 and 5) and the number of byzantine peers (bits 6 and
-// 7), which is always below the honest count. Byte 1 is the fault mask. The
-// rest are ops, one per peer per broadcast. A seed shorter than two bytes runs
-// the default fault classes. The low nibble 0xf of byte 0 is reserved for a
-// mode added later; it decodes to the checkpoint mode for now.
+// decodeCFHSeed decodes a seed. Byte 0 picks the mode (bit 0), whether honest
+// faults are correlated (bit 1), the number of honest peers (bits 4 and 5) and
+// the number of byzantine peers (bits 6 and 7), which is always below the
+// honest count. Bits 2 and 3 are unused. Byte 1 is the fault mask. The rest
+// are ops, one per peer per broadcast, except that correlated honest peers
+// share one. A seed shorter than two bytes runs the default fault classes.
 func decodeCFHSeed(seed []byte) cfhConfig {
 	var b0 byte
 	if len(seed) > 0 {
 		b0 = seed[0]
 	}
 	cfg := cfhConfig{
-		mode:   cfhMode(b0 & 1),
-		faults: cfhDefaultFaults,
-		honest: 2 + int(b0>>4&3)%3,
+		mode:       cfhMode(b0 & 1),
+		faults:     cfhDefaultFaults,
+		honest:     2 + int(b0>>4&3)%3,
+		correlated: b0&2 != 0,
 	}
 	cfg.byzantine = int(b0>>6) % cfg.honest
 	if len(seed) > 1 {

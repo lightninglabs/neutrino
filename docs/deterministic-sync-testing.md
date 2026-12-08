@@ -553,7 +553,7 @@ SHA-256 of the seed.
 
 | Bytes | Meaning |
 | --- | --- |
-| 0 | Bit 0 selects the mode. Bits 4 and 5 give the honest peer count, `2 + bits % 3`, so 2 to 4. Bits 6 and 7 give the byzantine count, `bits % honest`, which is always below the honest count. The low nibble `0xf` is reserved for a later mode and decodes to the checkpoint mode. |
+| 0 | Bit 0 selects the mode. Bit 1 makes honest faults correlated: every honest peer acts on the op the first one draws in a round, as when one outage or partition hits all of them. Bits 4 and 5 give the honest peer count, `2 + bits % 3`, so 2 to 4. Bits 6 and 7 give the byzantine count, `bits % honest`, which is always below the honest count. Bits 2 and 3 are unused. |
 | 1 | Fault mask, one bit per `cfhFault` class. A seed shorter than two bytes runs `cfhDefaultFaults`, every class but lag. |
 | 2 onward | Ops, truncated to `cfhMaxOps` (64). Each broadcast consumes one op per peer that is not banned. |
 
