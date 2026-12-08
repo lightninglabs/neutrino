@@ -531,7 +531,7 @@ once.
 | Block handler and chain store | `startBlockHandler` and the chainstore actor, which commit filter headers and publish `tipFeed` | New blocks: `cfhRun.extend` commits them as block header sync would |
 | Filters | BIP 158 filters built with `builder.BuildBasicFilter` over real blocks, and checked against those blocks by production | The blocks: `GetBlock` serves the fixture chain |
 | Peers | Wire messages from `wire` | Every peer: `cfhPeer` and its `cfhConn` connections |
-| Stores | The `headerfs` store contracts | `memBlockHeaderStore` and `memFilterHeaderStore`, with no faults |
+| Stores | The `headerfs` store contracts | `memBlockHeaderStore` and `memFilterHeaderStore`, which never fail; a corrupted-tip run starts with a zero filter header at the tip |
 | Checkpointed fetch | The Syncer's decision to fetch against a checkpoint list | The fetch itself: `QueryDispatcher` is `mockDispatcher`, and the run ends at `FetchCheckpointed` |
 | Time | Every production timer and timeout | The clock: virtual time inside the bubble |
 
@@ -553,7 +553,7 @@ SHA-256 of the seed.
 
 | Bytes | Meaning |
 | --- | --- |
-| 0 | Bit 0 selects the mode. Bit 1 makes honest faults correlated: every honest peer acts on the op the first one draws in a round, as when one outage or partition hits all of them. Bits 4 and 5 give the honest peer count, `2 + bits % 3`, so 2 to 4. Bits 6 and 7 give the byzantine count, `bits % honest`, which is always below the honest count. Bits 2 and 3 are unused. |
+| 0 | Bit 0 selects the mode. Bit 1 makes honest faults correlated: every honest peer acts on the op the first one draws in a round, as when one outage or partition hits all of them. Bits 4 and 5 give the honest peer count, `2 + bits % 3`, so 2 to 4. Bits 6 and 7 give the byzantine count, `bits % honest`, which is always below the honest count. Bits 2 and 3 set to `01` in the tip mode start the run with a corrupted filter tip, and then allow at most one byzantine peer. |
 | 1 | Fault mask, one bit per `cfhFault` class. A seed shorter than two bytes runs `cfhDefaultFaults`, every class but lag. |
 | 2 onward | Ops, truncated to `cfhMaxOps` (64). Each broadcast consumes one op per peer that is not banned. |
 
@@ -561,12 +561,13 @@ SHA-256 of the seed.
 | --- | --- | --- | --- |
 | `tip` (`cfhModeTip`) | 2,000 plus 0 to 30, above the last checkpoint | 1 to 8 blocks above the filter tip | The filter tip reaches the block tip, through uncheckpointed rounds only |
 | `checkpoint` (`cfhModeCheckpoint`) | 1,000 plus 0 to 40 | 2,001 plus 0 to 299 | The Syncer settles on checkpoints to fetch against, and they are the honest ones |
+| `tip` with a corrupted tip (`corruptTip`) | As `tip`, with a zero filter header stored at the filter tip | As `tip` | The cfheaders fetch or checkpoint conflict resolution reports the store disagreeing with the peers, once they heal |
 
 | Bit | Class | What it lets the world do |
 | --- | --- | --- |
 | 0 | `cfhForge` | Byzantine peers forge cfheaders, filters and checkpoints |
 | 1 | `cfhSilent` | Byzantine peers stay connected and never answer; honest peers miss the filter query that follows cfheaders they answered |
-| 2 | `cfhDisconnect` | Peers disconnect without answering and come back later |
+| 2 | `cfhDisconnect` | Peers disconnect without answering, or answer and then disconnect, and come back later |
 | 3 | `cfhReconnect` | Peers disconnect and reconnect within the round on a new connection |
 | 4 | `cfhLate` | A peer that is down connects after production noted whom to ask, and answers |
 | 5 | `cfhSlow` | Peers answer late, after the work manager has retried |
@@ -582,7 +583,8 @@ budget is spent, answers after `1 + arg * 53` ms.
 
 | `op & 7` | Peer connected | Action |
 | --- | --- | --- |
-| 0, 1, 6 | yes | `cfhAnswer`: answer every request, honestly or as the peer claimed before |
+| 0, 6 | yes | `cfhAnswer`: answer every request, honestly or as the peer claimed before |
+| 1 | yes | `cfhServeLeave` when `cfhDisconnect` is on: answer, then drop `1 + arg % 4` seconds after the answer is due, usually after the round ended; otherwise `cfhAnswer` |
 | 2 | yes | `cfhForgeReply` for a byzantine peer when `cfhForge` is on |
 | 3 | yes | `cfhStaySilent` for a byzantine peer when `cfhSilent` is on. An honest peer takes `cfhSkipFollowUp` outside a quorum round when `cfhSilent` is on and budget remains; otherwise it takes `cfhStaySilent` when `cfhLag` is on and lag budget remains |
 | 4 | yes | `cfhLeave` when `cfhDisconnect` is on: drop after `1 + (arg % 8) * 700` ms |
@@ -598,8 +600,9 @@ quorum plan, and peers that join late connect right after it returns. Every
 other broadcast, such as the follow-up cfheaders and filter queries of
 conflict and mismatch resolution, draws its plan in `broadcastPeers`. When the
 Syncer waits for the block tip to move, `cfhWorld.extendOp` consumes one more
-op while ops remain and `cfhExtend` is on, and `cfhRun.extend` commits
-`1 + op % 3` blocks, up to `cfhChainHeight`.
+op while ops remain and `cfhExtend` is on, waits `(op >> 2) % 16` seconds,
+so peers can come and go between rounds as they do between blocks, and
+`cfhRun.extend` commits `1 + op % 3` blocks, up to `cfhChainHeight`.
 
 ### Run phases
 
@@ -643,8 +646,9 @@ flowchart TB
    return.
 4. **Goal.** A run ends when the Syncer waits for the block tip and no more
    blocks will arrive, or, in checkpoint mode, when the Syncer emits
-   `FetchCheckpointed` with checkpoints above the filter tip. `checkGoal`
-   then requires the mode's goal.
+   `FetchCheckpointed` with checkpoints above the filter tip. A
+   corrupted-tip run ends at the first report of the store disagreeing
+   with the peers during heal. `checkGoal` then requires the mode's goal.
 5. **Bounds.** A run fails after `cfhMaxEffects` (2,000) effects in all, or
    after `cfhHealEffects` (150) effects or `cfhHealTime` (10 minutes of
    virtual time) of heal without reaching the goal. If the Syncer returns no
@@ -726,7 +730,7 @@ superseded it, which `cfhPeer.returns` tracks.
 
 ### Invariants
 
-`cfhRun.check` runs three safety invariants after every effect. Each is its
+`cfhRun.check` runs four safety invariants after every effect. Each is its
 own method, so a failure names what broke.
 
 | Check | Asserts |
@@ -734,8 +738,9 @@ own method, so a failure names what broke.
 | `filterOnHonestChain` | The filter tip never goes back, and every filter header above the last checked height equals the fixture's honest filter header and is bound to the fixture's block at that height. Nothing in production rechecks an uncheckpointed filter header after it is written, so a forged one that reaches the store stays. |
 | `honestNeverBanned` | No honest peer is banned. Production may disconnect an honest peer for not answering, but a ban removes it for good. |
 | `publishedMatchesDurable` | Between effects, the filter tip `tipFeed` publishes is the durable filter tip, and names the fixture's block at that height. |
+| `corruptTipHeld` | In a corrupted-tip run, the filter tip stays at the corrupted height and keeps its zero filter header: nothing is written on top of it, since only peers agreeing with the corrupted header could supply what would chain from it. |
 | `checkpointsHonest` | Checked by `checkCheckpoints` on every `ConflictResolved` event and every `FetchCheckpointed` effect: the checkpoint list the Syncer settles on is no longer than the chain's, and each entry is the honest checkpoint. |
-| `goal` | Checked by `checkGoal` at the end: in tip mode the filter tip equals the block tip, and in checkpoint mode the Syncer settled on checkpoints. |
+| `goal` | Checked by `checkGoal` at the end: in tip mode the filter tip equals the block tip, in checkpoint mode the Syncer settled on checkpoints, and with a corrupted tip the store was reported as disagreeing with the peers. |
 | `bounded`, `liveness`, `syncer`, `stop` | The run reaches its goal within the effect and heal bounds, the Syncer does not stop with work left, and `blockManager.Stop` returns no error. |
 
 ### Corpus, campaigns and the nightly run
@@ -785,8 +790,16 @@ seed `run_number * 16 + n` for `n` in 1 to 4, as the header swarm does.
 - **One chain, no reorgs.** The fixture has one chain, `GetBlock` always
   serves it, and blocks only extend the tip. Block header sync is replaced
   by `headersSynced` returning true.
-- **No store faults or RTT.** The in-memory stores never fail, and every
-  `cfhConn` reports `LastPingMicros` as 0.
+- **Few store faults, no RTT.** The in-memory stores never fail, and the
+  only corruption is a zero filter header at the tip. Every `cfhConn`
+  reports `LastPingMicros` as 0.
+- **A byzantine majority with a corrupted tip.** With two or more byzantine
+  peers that agree with a corrupted tip and outnumber the honest replies of
+  a round, `checkPrevFilterHeaders` bans the honest peers by design, so the
+  corrupted-tip mode allows one byzantine peer.
+- **Wrong stop hash checkpoints.** A checkpoint reply for another stop hash
+  gives a byzantine peer nothing a forged list for the right one doesn't,
+  so the mutant of that check in `getCheckpts` survives.
 
 ## Other layers
 
