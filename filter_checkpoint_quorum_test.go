@@ -7,6 +7,7 @@ import (
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightninglabs/neutrino/banman"
 	"github.com/stretchr/testify/require"
 )
 
@@ -93,4 +94,81 @@ func testCheckpointsNeedQuorum(t *testing.T, leave bool) {
 			}, got, "round %d", round,
 		)
 	}
+}
+
+// TestCheckpointsCountPeersDroppedInResolution has two peers serve checkpoint
+// lists that conflict. One answers the follow-up cfheaders query and the other
+// doesn't, so conflict resolution disconnects it without a ban. The next
+// checkpoint round runs before it's back, with only the peer that answered
+// connected. That round must not return the lone answer: the dropped peer
+// still counts as having left.
+func TestCheckpointsCountPeersDroppedInResolution(t *testing.T) {
+	t.Parallel()
+
+	// The silent peer makes the follow-up query wait out its timeout, so
+	// we run in a bubble.
+	synctest.Test(t, testCheckpointsCountPeersDroppedInResolution)
+}
+
+func testCheckpointsCountPeersDroppedInResolution(t *testing.T) {
+	bm, hdrStore, cfStore, err := setupBlockManager(t)
+	require.NoError(t, err)
+
+	genesisBlockHeader, _, err := hdrStore.ChainTip()
+	require.NoError(t, err)
+	genesisFilterHeader, _, err := cfStore.ChainTip()
+	require.NoError(t, err)
+	headers, err := generateHeaders(
+		genesisBlockHeader, genesisFilterHeader, nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, hdrStore.WriteHeaders(headers.blockHeaders[1:]...))
+	require.NoError(t, bm.ResetHeaderState())
+
+	// The lists differ at index one, so the follow-up query starts at
+	// height 1000. The peer that answers serves the honest headers there.
+	const k = 1
+	from := uint32(k * wire.CFCheckptInterval)
+	to := from + wire.MaxCFHeadersPerMsg - 1
+	reply := &wire.MsgCFHeaders{
+		FilterType:       wire.GCSFilterRegular,
+		StopHash:         headers.blockHeaders[to].BlockHash(),
+		PrevFilterHeader: headers.cfHeaders[from-1].FilterHash,
+	}
+	for h := from; h <= to; h++ {
+		reply.FilterHashes = append(
+			reply.FilterHashes, &headers.filterHashes[h],
+		)
+	}
+
+	otherCPs := make([]*chainhash.Hash, len(headers.checkpoints))
+	copy(otherCPs, headers.checkpoints)
+	otherCPs[k] = &chainhash.Hash{0xba, 0xd}
+
+	lone, silent := quorumPeerAddr(0), quorumPeerAddr(1)
+	bm.cfg.Broadcaster = newScriptedBroadcaster(map[string][]wire.Message{
+		lone: {reply}, silent: nil,
+	})
+	bm.cfg.DisconnectPeer = func(string) error { return nil }
+	bm.cfg.BanPeer = func(string, banman.Reason) error { return nil }
+
+	_, _ = bm.cfSync.resolveConflict(
+		map[string][]*chainhash.Hash{
+			lone: headers.checkpoints, silent: otherCPs,
+		}, cfStore, wire.GCSFilterRegular,
+	)
+
+	// The next round runs with only the peer that answered.
+	stop := headers.blockHeaders[len(headers.blockHeaders)-1].BlockHash()
+	bm.cfg.CFHeaderPeers = func() []cfHeaderPeer {
+		return []cfHeaderPeer{{addr: lone, id: 1}}
+	}
+	bm.cfg.Broadcaster = newScriptedBroadcaster(map[string][]wire.Message{
+		lone: {&wire.MsgCFCheckpt{
+			FilterType:    wire.GCSFilterRegular,
+			StopHash:      stop,
+			FilterHeaders: headers.checkpoints,
+		}},
+	})
+	require.Empty(t, bm.cfSync.getCheckpts(&stop, wire.GCSFilterRegular))
 }
