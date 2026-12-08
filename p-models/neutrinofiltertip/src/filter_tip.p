@@ -45,6 +45,11 @@ enum TipRule {
     // mismatch resolution disconnects don't count as having left.
     RuleQuorumForgetDropped,
 
+    // RuleQuorumNoRenew is the shipped rule, except that a peer that leaves
+    // again while it still counts keeps the deadline from when it first
+    // left.
+    RuleQuorumNoRenew,
+
     // RuleQuorum is the shipped rule: the quorum, with the peers that left
     // held for a bounded number of rounds.
     RuleQuorum
@@ -81,7 +86,7 @@ type TipDecision = (
 // TipQuorum updates hold with the round run at round now, and returns how many
 // agreeing replies the round needs along with the new hold.
 fun TipQuorum(hold: TipHold, round: TipRound, now: int,
-    hold_rounds: int): (need: int, hold: TipHold) {
+    hold_rounds: int, renew: bool): (need: int, hold: TipHold) {
 
     var conn: int;
     var peer: int;
@@ -104,7 +109,9 @@ fun TipQuorum(hold: TipHold, round: TipRound, now: int,
             }
             continue;
         }
-        hold[peer] = now + hold_rounds;
+        if (renew || !(peer in hold) || hold[peer] <= now) {
+            hold[peer] = now + hold_rounds;
+        }
     }
 
     counted = sizeof(keys(round.replies));
@@ -189,16 +196,17 @@ fun DecideTip(rule: TipRule, round: TipRound, hold: TipHold, now: int,
 
     need = 1;
     if (rule == RuleQuorumNoHold) {
-        quorum = TipQuorum(fresh, round, now, hold_rounds);
+        quorum = TipQuorum(fresh, round, now, hold_rounds, true);
         need = quorum.need;
     } else if (rule != RuleAnyReply) {
-        quorum = TipQuorum(hold, round, now, hold_rounds);
+        quorum = TipQuorum(hold, round, now, hold_rounds,
+            rule != RuleQuorumNoRenew);
         need = quorum.need;
         hold = quorum.hold;
     }
 
     resolved = ResolveTip(round.replies, round.dropped);
-    if (rule == RuleQuorum) {
+    if (rule == RuleQuorum || rule == RuleQuorumNoRenew) {
         foreach (peer in resolved.disconnected) {
             hold[peer] = now + hold_rounds;
         }
