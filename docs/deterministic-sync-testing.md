@@ -815,11 +815,12 @@ than a millisecond. Those are Go scheduler traces, not P checker schedules.
 
 ## Known gaps
 
-- **No cfheader DST.** The filter-header path, `cfHeaderSync` and the query
-  work manager are not driven. So the producer-side invariant is unchecked:
-  after a reorg, every stored filter header's block hash must equal the block-header
-  store's hash at that height. the chain store rollback on the block handler and
-  `cfHeaderSync` both write the filter-header store today. Tracked in
+- **No reorg in the filter peer swarm.** The filter peer swarm drives
+  `cfHeaderSync` and the query work manager, but over one fixed chain. So the
+  producer-side invariant is unchecked: after a reorg, every stored filter
+  header's block hash must equal the block-header store's hash at that
+  height. The chain store rollback on the block handler and `cfHeaderSync`
+  both write the filter-header store today. Tracked in
   [#416](https://github.com/lightninglabs/neutrino/issues/416).
 - **Notification order is recorded, not asserted.** A connected notification
   for an old-fork block can reach subscribers after its disconnected
