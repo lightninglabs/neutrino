@@ -67,14 +67,16 @@ const (
 	// cfhStayDown is a peer that is down staying down.
 	cfhStayDown
 
-	// cfhSkipFilter answers every request but a filter query. Only
-	// honest peers do, for a block they served cfheaders for.
-	cfhSkipFilter
+	// cfhSkipFollowUp misses the follow-up query that comes after a
+	// round it answered: the cfheaders query of checkpoint conflict
+	// resolution, or the filter query of header mismatch resolution. Only
+	// honest peers do, for data they already served.
+	cfhSkipFollowUp
 )
 
 var cfhActionNames = []string{
 	"answer", "forge", "silent", "leave", "rejoin", "late", "down",
-	"skipfilter",
+	"skipfollowup",
 }
 
 // cfhAction is what a peer does in one broadcast, and when.
@@ -102,7 +104,7 @@ func (a cfhAction) String() string {
 	case cfhLeave:
 		return fmt.Sprintf("%s@%v+%v", name, a.delay, a.down)
 
-	case cfhStaySilent, cfhStayDown, cfhSkipFilter:
+	case cfhStaySilent, cfhStayDown, cfhSkipFollowUp:
 		return name
 	}
 
@@ -178,13 +180,8 @@ func (c *cfhConn) QueueMessageWithEncoding(msg wire.Message,
 	p.sent++
 
 	switch p.action.kind {
-	case cfhStaySilent, cfhLeave, cfhRejoin, cfhStayDown:
+	case cfhStaySilent, cfhLeave, cfhRejoin, cfhStayDown, cfhSkipFollowUp:
 		return
-
-	case cfhSkipFilter:
-		if _, ok := msg.(*wire.MsgGetCFilters); ok {
-			return
-		}
 	}
 
 	reply := w.reply(p, msg)
@@ -500,13 +497,14 @@ func (w *cfhWorld) decideLocked(p *cfhPeer, op byte, fromSeed,
 			return cfhAction{kind: cfhStaySilent}
 		}
 
-		// An honest peer can fail to answer the filter query that
-		// follows cfheaders it answered. It has the block, so this
+		// An honest peer can fail to answer a follow-up query about
+		// data it already served, the cfheaders after its checkpoints
+		// or the filter after its cfheaders. It has the data, so this
 		// isn't lag, and production drops it for not answering.
 		if p.honest && !cfheaders && w.enabled(cfhSilent) &&
 			w.spendLocked(p) {
 
-			return cfhAction{kind: cfhSkipFilter}
+			return cfhAction{kind: cfhSkipFollowUp}
 		}
 		if p.honest && w.enabled(cfhLag) && w.lag > 0 {
 			w.lag--

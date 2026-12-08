@@ -584,7 +584,7 @@ budget is spent, answers after `1 + arg * 53` ms.
 | --- | --- | --- |
 | 0, 1, 6 | yes | `cfhAnswer`: answer every request, honestly or as the peer claimed before |
 | 2 | yes | `cfhForgeReply` for a byzantine peer when `cfhForge` is on |
-| 3 | yes | `cfhStaySilent` for a byzantine peer when `cfhSilent` is on. An honest peer takes `cfhSkipFilter` outside a quorum round when `cfhSilent` is on and budget remains; otherwise it takes `cfhStaySilent` when `cfhLag` is on and lag budget remains |
+| 3 | yes | `cfhStaySilent` for a byzantine peer when `cfhSilent` is on. An honest peer takes `cfhSkipFollowUp` outside a quorum round when `cfhSilent` is on and budget remains; otherwise it takes `cfhStaySilent` when `cfhLag` is on and lag budget remains |
 | 4 | yes | `cfhLeave` when `cfhDisconnect` is on: drop after `1 + (arg % 8) * 700` ms |
 | 5 | yes | `cfhRejoin` when `cfhReconnect` is on: drop after `1 + arg * 150` ms and reconnect at once |
 | 7 | yes | Answer after `2100 + arg * 120` ms when `cfhSlow` is on, which is past `cfHeaderCollectTimeout` (2 s) |
@@ -676,7 +676,7 @@ one `cfhConn` at a time, and each new connection gets a new id, which
 ```mermaid
 stateDiagram-v2
     [*] --> Up: newCFHWorld connectLocked
-    Up --> Up: cfhAnswer, cfhForgeReply,<br/>cfhStaySilent, cfhSkipFilter
+    Up --> Up: cfhAnswer, cfhForgeReply,<br/>cfhStaySilent, cfhSkipFollowUp
     Up --> Up: cfhRejoin<br/>dropLocked(down 0), new conn id
     Up --> Down: cfhLeave after delay
     Up --> Down: DisconnectPeer<br/>redial after ConnectionRetryInterval
@@ -701,10 +701,11 @@ superseded it, which `cfhPeer.returns` tracks.
 - **Byzantine peers.** They have no budget. One that leaves stays down for
   `2 + 3 * arg` seconds.
 - **Silence.** A silent peer stays connected and never answers, so the work
-  manager retries it until the broadcast times out. `cfhSkipFilter` is the
-  honest variant: the peer answers cfheaders but not the `getcfilters` that
-  mismatch resolution sends next, so production disconnects it without a
-  ban.
+  manager retries it until the broadcast times out. `cfhSkipFollowUp` is the
+  honest variant: the peer answers a round but not the follow-up query
+  about the data it served, either the `getcfheaders` that checkpoint
+  conflict resolution sends or the `getcfilters` that mismatch resolution
+  sends, so production disconnects it without a ban.
 - **Disconnect and reconnect.** `cfhLeave` drops the connection partway
   through the broadcast. `cfhRejoin` drops it and connects again at once, so
   the address is back before the round ends but on a new connection id.
