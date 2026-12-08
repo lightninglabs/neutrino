@@ -307,6 +307,12 @@ type cfhWorld struct {
 	// plans counts the broadcasts.
 	plans int
 
+	// corruptHeight is the corrupted filter tip of a corruptTip run. A
+	// byzantine peer that forges the previous filter header of cfheaders
+	// starting right above it serves the corrupted one, agreeing with
+	// our store against the honest peers.
+	corruptHeight uint32
+
 	// events, seq, wake and stop drive the scheduler.
 	events cfhEvents
 	seq    uint64
@@ -1001,6 +1007,10 @@ func (w *cfhWorld) forgeHeaders(p *cfhPeer, reply *wire.MsgCFHeaders,
 	n := len(reply.FilterHashes)
 	if variant%4 == 3 {
 		reply.PrevFilterHeader = w.forgedHash('p', p, start)
+		if w.cfg.corruptTip && start == w.corruptHeight+1 {
+			reply.PrevFilterHeader = chainhash.Hash{}
+		}
+
 		return
 	}
 

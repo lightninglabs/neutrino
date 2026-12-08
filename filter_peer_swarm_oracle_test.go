@@ -14,6 +14,31 @@ func (r *cfhRun) check() {
 	r.filterOnHonestChain()
 	r.honestNeverBanned()
 	r.publishedMatchesDurable()
+	r.corruptTipHeld()
+}
+
+// corruptTipHeld checks that nothing is written on top of a corrupted filter
+// tip, and that it isn't replaced. Every header written there would chain from
+// a filter header no honest peer serves, so only peers that agree with the
+// corrupted one could have supplied it.
+func (r *cfhRun) corruptTipHeld() {
+	if !r.cfg.corruptTip {
+		return
+	}
+
+	r.filters.mtx.RLock()
+	defer r.filters.mtx.RUnlock()
+
+	tip := uint32(len(r.filters.headers) - 1)
+	if tip != r.corruptHeight {
+		r.fail("corruptTipHeld", "filter tip moved from the "+
+			"corrupted %d to %d", r.corruptHeight, tip)
+		return
+	}
+	if r.filters.headers[tip].FilterHash != (chainhash.Hash{}) {
+		r.fail("corruptTipHeld", "corrupted filter tip at %d "+
+			"replaced", tip)
+	}
 }
 
 // filterOnHonestChain checks that every filter header in the store is the
@@ -107,8 +132,9 @@ func (r *cfhRun) checkCheckpoints(stage string,
 }
 
 // checkGoal checks that the run reached its goal: in the tip mode the filter
-// tip is the block tip, and in the checkpoint mode the Syncer settled on the
-// honest checkpoints.
+// tip is the block tip, in the checkpoint mode the Syncer settled on the
+// honest checkpoints, and with a corrupted tip the store was reported as
+// disagreeing with the peers.
 func (r *cfhRun) checkGoal() {
 	if r.failure != "" {
 		return
@@ -116,6 +142,18 @@ func (r *cfhRun) checkGoal() {
 
 	if r.cfg.mode == cfhModeCheckpoint && r.resolved {
 		r.world.logf("goal: checkpoints settled")
+		return
+	}
+
+	// A corrupted tip is never fixed by the peers, so the goal is the
+	// cfheaders fetch telling the user their store disagrees with them.
+	if r.cfg.corruptTip {
+		if !r.flagged {
+			r.fail("goal", "corrupted filter tip at %d never "+
+				"reported", r.corruptHeight)
+			return
+		}
+		r.world.logf("goal: corrupted filter tip reported")
 		return
 	}
 

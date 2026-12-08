@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -153,14 +154,25 @@ type cfhConfig struct {
 	// correlated makes every honest peer act on the same op in a round,
 	// as when one outage or partition hits all of them at once.
 	correlated bool
+
+	// corruptTip starts a tip mode run with a zero filter header stored
+	// at the filter tip, as a store with zero-filled records at its tip
+	// has. Every honest peer then disagrees with our tip, and a byzantine
+	// peer can agree with it. The run must never ban an honest peer for
+	// that, never write on top of the tip, and must report the store
+	// disagreeing with the peers once they heal.
+	corruptTip bool
 }
 
 // decodeCFHSeed decodes a seed. Byte 0 picks the mode (bit 0), whether honest
 // faults are correlated (bit 1), the number of honest peers (bits 4 and 5) and
 // the number of byzantine peers (bits 6 and 7), which is always below the
-// honest count. Bits 2 and 3 are unused. Byte 1 is the fault mask. The rest
-// are ops, one per peer per broadcast, except that correlated honest peers
-// share one. A seed shorter than two bytes runs the default fault classes.
+// honest count. Bits 2 and 3 set to 01 in the tip mode corrupt the filter
+// tip, and then there is at most one byzantine peer: with more, a byzantine
+// majority of the replies can get an honest peer banned by design. Byte 1 is
+// the fault mask. The rest are ops, one per peer per broadcast, except that
+// correlated honest peers share one. A seed shorter than two bytes runs the
+// default fault classes.
 func decodeCFHSeed(seed []byte) cfhConfig {
 	var b0 byte
 	if len(seed) > 0 {
@@ -173,6 +185,10 @@ func decodeCFHSeed(seed []byte) cfhConfig {
 		correlated: b0&2 != 0,
 	}
 	cfg.byzantine = int(b0>>6) % cfg.honest
+	cfg.corruptTip = cfg.mode == cfhModeTip && b0>>2&3 == 1
+	if cfg.corruptTip && cfg.byzantine > 1 {
+		cfg.byzantine = 1
+	}
 	if len(seed) > 1 {
 		cfg.faults = cfhFault(seed[1])
 	}
@@ -457,6 +473,12 @@ type cfhRun struct {
 	// resolved is set once the Syncer settled on checkpoints.
 	resolved bool
 
+	// corruptHeight is the filter tip a corruptTip run starts at, and
+	// flagged is set once the cfheaders fetch or checkpoint conflict
+	// resolution reported the store disagreeing with the peers.
+	corruptHeight uint32
+	flagged       bool
+
 	// failure is the first invariant that broke, if any.
 	failure string
 }
@@ -530,12 +552,17 @@ func newCFHRun(t *testing.T, seed []byte) *cfhRun {
 			Height:     height,
 		})
 	}
+	if cfg.corruptTip {
+		filterHeaders[filterTip-1].FilterHash = chainhash.Hash{}
+		r.corruptHeight = filterTip
+	}
 	if err := r.filters.WriteHeaders(filterHeaders...); err != nil {
 		t.Fatalf("unable to write filter headers: %v", err)
 	}
 	r.checked = filterTip
 
 	r.world = newCFHWorld(cfg, r.fx, rng)
+	r.world.corruptHeight = r.corruptHeight
 
 	bm, err := newBlockManager(&blockManagerCfg{
 		ChainParams:      *params,
@@ -677,6 +704,15 @@ func (r *cfhRun) step(effect filtersync.Effect) (filtersync.Event, bool) {
 	r.observe(effect, event)
 	r.check()
 
+	// A corrupted tip can't heal, so the run ends once the peers that
+	// healed have reported it.
+	if r.cfg.corruptTip && r.flagged && r.failure == "" {
+		if healing, _ := r.world.healing(); healing {
+			r.checkGoal()
+			return nil, true
+		}
+	}
+
 	return event, false
 }
 
@@ -746,11 +782,19 @@ func (r *cfhRun) observe(effect filtersync.Effect, event filtersync.Event) {
 		outcome = fmt.Sprintf("good=%d err=%v", len(e.Good), e.Err)
 		r.checkCheckpoints("resolve", e.Good)
 
+		// A corrupted tip at a checkpoint height is reported here.
+		if errors.Is(e.Err, errStoreDisagreesWithPeers) {
+			r.flagged = true
+		}
+
 	case filtersync.CheckpointsFetched:
 		outcome = fmt.Sprintf("peers=%d", len(e.ByPeer))
 
 	case filtersync.UncheckpointedFetched:
 		outcome = fmt.Sprintf("err=%v", e.Err)
+		if errors.Is(e.Err, errStoreDisagreesWithPeers) {
+			r.flagged = true
+		}
 
 	case filtersync.CheckpointedFetched:
 		outcome = fmt.Sprintf("err=%v", e.Err)
@@ -804,8 +848,9 @@ func (res cfhResult) describe(seed []byte) string {
 		tail = tail[len(tail)-60:]
 	}
 
-	return fmt.Sprintf("seed %x: mode=%v honest=%d byzantine=%d "+
-		"faults=%v ops=%d\n%s\n%s", seed, cfg.mode, cfg.honest,
-		cfg.byzantine, cfg.faults, len(cfg.ops), res.Failure,
+	return fmt.Sprintf("seed %x: mode=%v corrupt=%v honest=%d "+
+		"byzantine=%d faults=%v ops=%d\n%s\n%s", seed, cfg.mode,
+		cfg.corruptTip, cfg.honest, cfg.byzantine, cfg.faults,
+		len(cfg.ops), res.Failure,
 		strings.Join(tail, "\n"))
 }
