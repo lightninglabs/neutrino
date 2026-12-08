@@ -1,13 +1,43 @@
 package neutrino
 
-// This file holds the entry points of the filter peer swarm.
+// This file holds the entry points of the filter peer swarm: the fixed corpus,
+// a reproducible swarm campaign, the replay of one seed and a fuzz target over
+// the same runner.
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
+	"flag"
 	"fmt"
+	"math/rand/v2"
+	"os"
 	"testing"
 
+	"github.com/btcsuite/btclog"
 	"github.com/stretchr/testify/require"
+)
+
+var (
+	// cfhSwarmRuns is the number of seeds TestCFHeaderPeerSwarmDSTSwarm
+	// runs.
+	cfhSwarmRuns = flag.Int("cfh.swarm", 64,
+		"number of seeds in TestCFHeaderPeerSwarmDSTSwarm")
+
+	// cfhSwarmSeed seeds the swarm campaign's seed generator.
+	cfhSwarmSeed = flag.Uint64("cfh.seed", 1,
+		"seed of the filter peer swarm generator")
+
+	// cfhSwarmLag lets the swarm generator turn on honest lag.
+	cfhSwarmLag = flag.Bool("cfh.lag", false,
+		"let filter peer swarm seeds enable honest lag")
+
+	// cfhReplay is a hex seed for TestCFHeaderPeerSwarmDSTReplay.
+	cfhReplay = flag.String("cfh.replay", "",
+		"hex seed replayed by TestCFHeaderPeerSwarmDSTReplay")
+
+	// cfhLog enables production logging when replaying a seed.
+	cfhLog = flag.Bool("cfh.log", false,
+		"log filter sync output in TestCFHeaderPeerSwarmDSTReplay")
 )
 
 // cfhCorpus is the fixed corpus, drawn from the generator with -cfh.seed=7.
@@ -57,4 +87,76 @@ func TestCFHeaderPeerSwarmDST(t *testing.T) {
 				"same seed produced a different run")
 		})
 	}
+}
+
+// cfhSwarmSeedFrom derives the next seed of a campaign. Honest lag stays off
+// unless -cfh.lag is set.
+func cfhSwarmSeedFrom(rng *rand.Rand, lag bool) []byte {
+	seed := make([]byte, 2+rng.IntN(cfhMaxOps))
+	for i := range seed {
+		seed[i] = byte(rng.Uint32())
+	}
+	if !lag {
+		seed[1] &^= byte(cfhLag)
+	}
+
+	return seed
+}
+
+// TestCFHeaderPeerSwarmDSTSwarm runs a reproducible swarm campaign. Each seed
+// draws its own mode, peers and fault classes. Set the count with -cfh.swarm
+// and the generator with -cfh.seed.
+func TestCFHeaderPeerSwarmDSTSwarm(t *testing.T) {
+	rng := rand.New(rand.NewPCG(*cfhSwarmSeed, 0))
+	for i := 0; i < *cfhSwarmRuns; i++ {
+		seed := cfhSwarmSeedFrom(rng, *cfhSwarmLag)
+		result := runCFHSwarm(t, seed)
+		if result.Failure != "" {
+			t.Fatalf("swarm seed %d failed after %d runs: %s", i,
+				i+1, result.describe(seed))
+		}
+	}
+}
+
+// TestCFHeaderPeerSwarmDSTReplay replays one seed given with -cfh.replay, for
+// example one printed by a failing campaign. Add -cfh.log for logs.
+func TestCFHeaderPeerSwarmDSTReplay(t *testing.T) {
+	if *cfhReplay == "" {
+		t.Skip("no -cfh.replay seed")
+	}
+	seed, err := hex.DecodeString(*cfhReplay)
+	require.NoError(t, err)
+
+	if *cfhLog {
+		logger := btclog.NewBackend(os.Stderr).Logger("CFH")
+		logger.SetLevel(btclog.LevelDebug)
+		UseLogger(logger)
+		t.Cleanup(func() { UseLogger(btclog.Disabled) })
+	}
+
+	result := runCFHSwarm(t, seed)
+	for _, line := range result.Log {
+		t.Log(line)
+	}
+	require.Empty(t, result.Failure, result.describe(seed))
+	require.Equal(t, result, runCFHSwarm(t, seed),
+		"same seed produced a different run")
+}
+
+// FuzzCFHeaderPeerSwarmDST runs the swarm on fuzzer inputs.
+func FuzzCFHeaderPeerSwarmDST(f *testing.F) {
+	for _, seed := range cfhSeeds(f) {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, seed []byte) {
+		first := runCFHSwarm(t, seed)
+		require.Empty(t, first.Failure, first.describe(seed))
+
+		// Determinism is checked on the corpus. Re-run a sample of
+		// generated inputs too, keyed by content so a saved input
+		// replays the same way.
+		if sha256.Sum256(seed)[0]%16 == 0 {
+			require.Equal(t, first, runCFHSwarm(t, seed))
+		}
+	})
 }
