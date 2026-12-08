@@ -1035,6 +1035,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		GetBlock:         s.GetBlock,
 		firstPeerSignal:  s.firstPeerConnect,
 		Broadcaster:      s.workManager,
+		CFHeaderPeers:    s.cfHeaderPeers,
 	})
 	if err != nil {
 		return nil, err

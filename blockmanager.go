@@ -91,6 +91,13 @@ const (
 	// Early agreement is not authentication: collect remaining peers so a
 	// prompt honest conflict still reaches mismatch detection.
 	cfHeaderCollectTimeout = 2 * time.Second
+
+	// cfHeaderCollectTries is how many times an uncheckpointed cfheaders
+	// query is sent to a peer that hasn't answered yet, each attempt
+	// waiting cfHeaderCollectTimeout. A peer that learned of the stop block
+	// after we did gets asked again once it has caught up, rather than
+	// dropping out of the round.
+	cfHeaderCollectTries = 3
 )
 
 // zeroHash is the zero value hash (all zeros). It is defined as a convenience.
@@ -199,6 +206,12 @@ type blockManagerCfg struct {
 	// collects their responses. It backs the all-peer checks used to
 	// sanity check compact filter headers and checkpoints.
 	Broadcaster querysyncwm.Broadcaster
+
+	// CFHeaderPeers returns the peers a Broadcast goes to, with the
+	// height each last announced. Uncheckpointed filter headers are only
+	// written once a majority of the peers that can answer agree on them.
+	// If nil, the peers that answer are taken to be every peer asked.
+	CFHeaderPeers func() []cfHeaderPeer
 }
 
 // blockManager provides a concurrency safe block manager for handling all

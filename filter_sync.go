@@ -232,11 +232,17 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	log.Infof("Attempting to fetch set of un-checkpointed filters "+
 		"at height=%v, hash=%v", blockHeight, snapshot.BlockHash)
 
-	// Query all peers for the responses.
+	// Query all peers for the responses. We note who we asked first, so
+	// we know how many replies make a majority and who stayed silent.
+	asked := c.cfg.cfHeaderPeers()
 	startHeight := filtHeight + 1
 	headers, numHeaders := c.getCFHeadersForAllPeersAt(
 		startHeight, fType, snapshot.StopHash, snapshot.StopHeight,
 	)
+	answered := make(map[string]struct{}, len(headers))
+	for peer := range headers {
+		answered[peer] = struct{}{}
+	}
 
 	// Ban any peer that responds with the wrong prev filter header, as
 	// long as some other peer shows that our tip is right.
@@ -265,6 +271,29 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 		headers, nil, startHeight, numHeaders, fType,
 	); err != nil {
 		return err
+	}
+
+	// Every reply left now agrees. Nothing checks these headers later,
+	// so we only write them once a majority of the peers that can answer
+	// stand behind them. Otherwise whichever peer answered first would
+	// decide our filter tip on its own.
+	need, silent := cfHeaderQuorum(
+		asked, c.cfg.cfHeaderPeers(), answered, snapshot.StopHeight,
+	)
+	if len(headers) < need {
+		// Peers that claim the stop block but never answered are
+		// disconnected without a ban, so silent peers can't hold the
+		// quorum out of reach.
+		for _, peer := range silent {
+			if err := c.cfg.DisconnectPeer(peer); err != nil {
+				log.Debugf("Unable to disconnect silent "+
+					"peer %v: %v", peer, err)
+			}
+		}
+
+		return fmt.Errorf("only %d peers agree on the cfheaders "+
+			"above height %d, need %d", len(headers), filtHeight,
+			need)
 	}
 
 	// Get the longest filter hash chain and write it to the store.
@@ -1353,6 +1382,7 @@ func (c *cfHeaderSync) getCFHeadersForAllPeersAt(height uint32,
 			},
 		},
 		querysyncwm.Timeout(cfHeaderCollectTimeout),
+		querysyncwm.NumRetries(cfHeaderCollectTries),
 	)
 	if err != nil {
 		log.Debugf("CF header broadcast ended early: %v", err)
@@ -1450,4 +1480,62 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	}
 
 	return checkpoints
+}
+
+// cfHeaderPeer is a peer a cfheaders broadcast goes to, with the height it last
+// announced.
+type cfHeaderPeer struct {
+	addr   string
+	height int32
+}
+
+// cfHeaderQuorum returns how many peers must agree on uncheckpointed filter
+// headers that end at stopHeight before we write them, and which silent peers
+// to drop if they don't. before holds the peers we asked and after the peers
+// connected once the round ended.
+//
+// The quorum is a majority of the peers that can answer. A peer we asked that
+// is still connected but announced a height below the stop block doesn't have
+// it yet, so it can't answer and doesn't count. A peer that disconnected during
+// the round still counts: some nodes disconnect a peer that asks about a block
+// they don't have yet, and that must not leave the first peer to answer to
+// decide on its own. A peer that answered always counts, even if it connected
+// after we noted who to ask.
+func cfHeaderQuorum(before, after []cfHeaderPeer,
+	answered map[string]struct{}, stopHeight uint32) (int, []string) {
+
+	stillConnected := make(map[string]int32, len(after))
+	for _, peer := range after {
+		stillConnected[peer.addr] = peer.height
+	}
+
+	counted := len(answered)
+	var silent []string
+	for _, peer := range before {
+		if _, ok := answered[peer.addr]; ok {
+			continue
+		}
+
+		height, ok := stillConnected[peer.addr]
+		switch {
+		case !ok:
+			counted++
+
+		case height >= 0 && uint32(height) >= stopHeight:
+			counted++
+			silent = append(silent, peer.addr)
+		}
+	}
+
+	return counted/2 + 1, silent
+}
+
+// cfHeaderPeers returns the peers a Broadcast is about to go to, or nil if the
+// config can't tell.
+func (cfg *blockManagerCfg) cfHeaderPeers() []cfHeaderPeer {
+	if cfg.CFHeaderPeers == nil {
+		return nil
+	}
+
+	return cfg.CFHeaderPeers()
 }

@@ -409,6 +409,19 @@ func (s *ChainService) eligiblePeers() []querysyncwm.Peer {
 	return peers
 }
 
+// cfHeaderPeers returns the peers eligiblePeers returns, which are the peers a
+// Broadcast goes to, with the height each last announced.
+func (s *ChainService) cfHeaderPeers() []cfHeaderPeer {
+	peers := s.Peers()
+
+	out := make([]cfHeaderPeer, len(peers))
+	for i, sp := range peers {
+		out[i] = cfHeaderPeer{addr: sp.Addr(), height: sp.LastBlock()}
+	}
+
+	return out
+}
+
 // DisconnectNodeByAddr disconnects a peer by target address. The address is
 // matched the way ConnectNode resolves it, and every peer is searched, those
 // still in their handshake as well. A permanent peer is reconnected. An error
