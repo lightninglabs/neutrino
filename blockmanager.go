@@ -98,6 +98,12 @@ const (
 	// after we did gets asked again once it has caught up, rather than
 	// dropping out of the round.
 	cfHeaderCollectTries = 3
+
+	// cfHeaderQuorumHold is how long the quorum of an uncheckpointed
+	// cfheaders round that didn't write applies to the rounds after it.
+	// It's longer than a permanent peer takes to reconnect, so the peers a
+	// failed round lost can come back before the quorum lapses.
+	cfHeaderQuorumHold = 30 * time.Second
 )
 
 // zeroHash is the zero value hash (all zeros). It is defined as a convenience.

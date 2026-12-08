@@ -61,12 +61,12 @@ type cfHeaderSync struct {
 	// returns at once.
 	quitCtx context.Context
 
-	// quorumStop and quorumNeed record the quorum the last uncheckpointed
-	// cfheaders round required and the stop block it was for, so a retry
-	// for the same block never needs fewer agreeing peers. They're only
-	// touched by the filter sync goroutine.
-	quorumStop chainhash.Hash
-	quorumNeed int
+	// quorumNeed and quorumHeldUntil record the quorum of the last
+	// uncheckpointed cfheaders round that didn't write and how long later
+	// rounds must meet it. They're only touched by the filter sync
+	// goroutine.
+	quorumNeed      int
+	quorumHeldUntil time.Time
 }
 
 // filterSyncLoop runs regular filter header sync. It must be run as a
@@ -259,7 +259,7 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	need, silent := cfHeaderQuorum(
 		asked, c.cfg.cfHeaderPeers(), answered, snapshot.StopHeight,
 	)
-	need = c.holdQuorum(snapshot.StopHash, need)
+	need = c.holdQuorum(need)
 
 	// Ban any peer that responds with the wrong prev filter header, as
 	// long as more peers agree with our tip than disagree.
@@ -328,6 +328,10 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	_, _, err = c.submitCFHeaders(
 		[]*wire.MsgCFHeaders{pristineHeaders},
 	)
+	if err == nil {
+		c.releaseQuorum()
+	}
+
 	return err
 }
 
@@ -1505,13 +1509,15 @@ type cfHeaderPeer struct {
 // to drop if they don't. before holds the peers we asked and after the peers
 // connected once the round ended.
 //
-// The quorum is a majority of the peers that can answer. A peer we asked that
-// is still connected but announced a height below the stop block doesn't have
-// it yet, so it can't answer and doesn't count. A peer that disconnected during
-// the round still counts: some nodes disconnect a peer that asks about a block
-// they don't have yet, and that must not leave the first peer to answer to
-// decide on its own. A peer that answered always counts, even if it connected
-// after we noted who to ask.
+// The quorum is a majority of the peers that answered or disconnected during
+// the round. A peer that disconnected counts: some nodes disconnect a peer that
+// asks about a block they don't have yet, and that must not leave the first
+// peer to answer to decide on its own. A peer still connected that never
+// answered doesn't count, as an honest peer with the block answers one of our
+// tries, so a silent peer either doesn't have the block yet or won't serve it,
+// and neither should hold sync back. The silent peers that announced the stop
+// block are the ones to drop. A peer that answered always counts, even if it
+// connected after we noted who to ask.
 func cfHeaderQuorum(before, after []cfHeaderPeer,
 	answered map[string]struct{}, stopHeight uint32) (int, []string) {
 
@@ -1533,7 +1539,6 @@ func cfHeaderQuorum(before, after []cfHeaderPeer,
 			counted++
 
 		case height >= 0 && uint32(height) >= stopHeight:
-			counted++
 			silent = append(silent, peer.addr)
 		}
 	}
@@ -1541,18 +1546,27 @@ func cfHeaderQuorum(before, after []cfHeaderPeer,
 	return counted/2 + 1, silent
 }
 
-// holdQuorum returns the quorum to require for uncheckpointed cfheaders ending
-// at stopHash: the larger of need and any quorum an earlier round for the same
-// stop block required. A failed round can disconnect the peers that raised the
-// quorum, some on their own and some by us, and a retry must not then accept
-// what that round refused from whoever is left. A new stop block starts afresh.
-func (c *cfHeaderSync) holdQuorum(stopHash chainhash.Hash, need int) int {
-	if stopHash == c.quorumStop {
+// holdQuorum returns the quorum to require for an uncheckpointed cfheaders
+// round: the larger of need and the quorum of a round that didn't write within
+// the last cfHeaderQuorumHold. A failed round can lose the peers that raised
+// its quorum, some disconnecting on their own and some by us, and a round soon
+// after, for the same stop block or the next, must not accept from whoever is
+// left what that round refused. The hold lapses, so a lasting drop in the
+// number of peers delays sync rather than stopping it. The quorum is held from
+// here until releaseQuorum is called after a write.
+func (c *cfHeaderSync) holdQuorum(need int) int {
+	now := time.Now()
+	if now.Before(c.quorumHeldUntil) {
 		need = max(need, c.quorumNeed)
 	}
-	c.quorumStop, c.quorumNeed = stopHash, need
+	c.quorumNeed, c.quorumHeldUntil = need, now.Add(cfHeaderQuorumHold)
 
 	return need
+}
+
+// releaseQuorum drops the held quorum once a round has written its headers.
+func (c *cfHeaderSync) releaseQuorum() {
+	c.quorumNeed, c.quorumHeldUntil = 0, time.Time{}
 }
 
 // cfHeaderPeers returns the peers a Broadcast is about to go to, or nil if the
