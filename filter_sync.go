@@ -977,10 +977,7 @@ func (c *cfHeaderSync) resolveConflict(
 	// follow-up header query without banning them.
 	for peer := range checkpoints {
 		if _, ok := headers[peer]; !ok {
-			if err := c.cfg.DisconnectPeer(peer); err != nil {
-				log.Errorf("Unable to disconnect peer %v: %v",
-					peer, err)
-			}
+			c.dropUnresponsive(peer)
 			delete(checkpoints, peer)
 		}
 	}
@@ -1173,18 +1170,7 @@ func (c *cfHeaderSync) banAndDisconnect(invalidPeers,
 			len(unresponsivePeers))
 	}
 	for _, peer := range unresponsivePeers {
-		// We drop the peer without proof it served anything wrong,
-		// so it still counts toward the uncheckpointed cfheaders
-		// quorum for a while, as if it had left during the round.
-		// Otherwise a round right after could count only the peers
-		// it disagreed with.
-		c.departedPeers()[peer] = time.Now().Add(cfHeaderQuorumHold)
-
-		err := c.cfg.DisconnectPeer(peer)
-		if err != nil {
-			log.Errorf("Unable to disconnect peer %v: %v", peer,
-				err)
-		}
+		c.dropUnresponsive(peer)
 	}
 
 	actedOn := make([]string, 0, len(invalidPeers)+len(unresponsivePeers))
@@ -1192,6 +1178,19 @@ func (c *cfHeaderSync) banAndDisconnect(invalidPeers,
 	actedOn = append(actedOn, unresponsivePeers...)
 
 	return actedOn
+}
+
+// dropUnresponsive disconnects a peer that missed a follow-up query, without
+// a ban. We drop it without proof it served anything wrong, so it still counts
+// toward the cfheaders and checkpoint quorums for a while, as if it had left
+// during the round. Otherwise a round right after could count only the peers
+// it disagreed with. Every disconnect without a ban goes through here.
+func (c *cfHeaderSync) dropUnresponsive(peer string) {
+	c.departedPeers()[peer] = time.Now().Add(cfHeaderQuorumHold)
+
+	if err := c.cfg.DisconnectPeer(peer); err != nil {
+		log.Errorf("Unable to disconnect peer %v: %v", peer, err)
+	}
 }
 
 // detectBadPeers fetches filters and the block at the given height to attempt
