@@ -240,7 +240,7 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 		"at height=%v, hash=%v", blockHeight, snapshot.BlockHash)
 
 	// Query all peers for the responses. We note who we asked first, so
-	// we know how many replies make a majority and who stayed silent.
+	// we know who disconnected during the round.
 	asked := c.cfg.cfHeaderPeers()
 	startHeight := filtHeight + 1
 	headers, numHeaders := c.getCFHeadersForAllPeersAt(
@@ -256,9 +256,7 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	// we write them, so we only write once a majority of the peers that
 	// can answer stand behind them. Otherwise whichever peer answered
 	// first would decide our filter tip on its own.
-	need, silent := cfHeaderQuorum(
-		asked, c.cfg.cfHeaderPeers(), answered, snapshot.StopHeight,
-	)
+	need := cfHeaderQuorum(asked, c.cfg.cfHeaderPeers(), answered)
 	need = c.holdQuorum(need)
 
 	// Ban any peer that responds with the wrong prev filter header, as
@@ -292,16 +290,6 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 
 	// Every reply left now agrees, and we need enough of them.
 	if len(headers) < need {
-		// Peers that claim the stop block but never answered are
-		// disconnected without a ban, so silent peers can't hold the
-		// quorum out of reach.
-		for _, peer := range silent {
-			if err := c.cfg.DisconnectPeer(peer); err != nil {
-				log.Debugf("Unable to disconnect silent "+
-					"peer %v: %v", peer, err)
-			}
-		}
-
 		return fmt.Errorf("only %d peers agree on the cfheaders "+
 			"above height %d, need %d", len(headers), filtHeight,
 			need)
@@ -1497,67 +1485,60 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	return checkpoints
 }
 
-// cfHeaderPeer is a peer a cfheaders broadcast goes to, with the height it last
-// announced.
+// cfHeaderPeer is a connection a cfheaders broadcast goes to. A permanent peer
+// that reconnects keeps its address but gets a new id.
 type cfHeaderPeer struct {
-	addr   string
-	height int32
+	addr string
+	id   int32
 }
 
 // cfHeaderQuorum returns how many peers must agree on uncheckpointed filter
-// headers that end at stopHeight before we write them, and which silent peers
-// to drop if they don't. before holds the peers we asked and after the peers
-// connected once the round ended.
+// headers before we write them. before holds the connections we asked and
+// after the connections up once the round ended.
 //
 // The quorum is a majority of the peers that answered or disconnected during
-// the round. A peer that disconnected counts: some nodes disconnect a peer that
-// asks about a block they don't have yet, and that must not leave the first
-// peer to answer to decide on its own. A peer still connected that never
-// answered doesn't count, as an honest peer with the block answers one of our
-// tries, so a silent peer either doesn't have the block yet or won't serve it,
-// and neither should hold sync back. The silent peers that announced the stop
-// block are the ones to drop. A peer that answered always counts, even if it
-// connected after we noted who to ask.
+// the round. A peer that disconnected counts, even if it reconnected before the
+// round ended: some nodes disconnect a peer that asks about a block they don't
+// have yet, and that must not leave the first peer to answer to decide on its
+// own. A connection still up that never answered doesn't count, as an honest
+// peer with the block answers one of our tries, so a silent peer either doesn't
+// have the block yet or won't serve it, and neither should hold sync back. A
+// peer that answered always counts, even if it connected after we noted who to
+// ask.
 func cfHeaderQuorum(before, after []cfHeaderPeer,
-	answered map[string]struct{}, stopHeight uint32) (int, []string) {
+	answered map[string]struct{}) int {
 
-	stillConnected := make(map[string]int32, len(after))
+	stillConnected := make(map[cfHeaderPeer]struct{}, len(after))
 	for _, peer := range after {
-		stillConnected[peer.addr] = peer.height
+		stillConnected[peer] = struct{}{}
 	}
 
 	counted := len(answered)
-	var silent []string
 	for _, peer := range before {
 		if _, ok := answered[peer.addr]; ok {
 			continue
 		}
-
-		height, ok := stillConnected[peer.addr]
-		switch {
-		case !ok:
+		if _, ok := stillConnected[peer]; !ok {
 			counted++
-
-		case height >= 0 && uint32(height) >= stopHeight:
-			silent = append(silent, peer.addr)
 		}
 	}
 
-	return counted/2 + 1, silent
+	return counted/2 + 1
 }
 
 // holdQuorum returns the quorum to require for an uncheckpointed cfheaders
 // round: the larger of need and the quorum of a round that didn't write within
 // the last cfHeaderQuorumHold. A failed round can lose the peers that raised
-// its quorum, some disconnecting on their own and some by us, and a round soon
-// after, for the same stop block or the next, must not accept from whoever is
-// left what that round refused. The hold lapses, so a lasting drop in the
-// number of peers delays sync rather than stopping it. The quorum is held from
-// here until releaseQuorum is called after a write.
+// its quorum, and a round soon after, for the same stop block or the next,
+// must not accept from whoever is left what that round refused. The hold runs
+// from the round that set it and isn't extended by later rounds that need no
+// more, so a lasting drop in the number of peers delays sync by at most
+// cfHeaderQuorumHold rather than stopping it. releaseQuorum drops it after a
+// write.
 func (c *cfHeaderSync) holdQuorum(need int) int {
 	now := time.Now()
-	if now.Before(c.quorumHeldUntil) {
-		need = max(need, c.quorumNeed)
+	if now.Before(c.quorumHeldUntil) && c.quorumNeed >= need {
+		return c.quorumNeed
 	}
 	c.quorumNeed, c.quorumHeldUntil = need, now.Add(cfHeaderQuorumHold)
 

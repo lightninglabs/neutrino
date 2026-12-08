@@ -26,20 +26,20 @@ const (
 	// roleGone disconnects during the round without answering.
 	roleGone quorumRole = iota
 
-	// roleSilent announced the stop block but never answers.
+	// roleSilent stays connected and never answers.
 	roleSilent
 
-	// roleBehind never answers and announced a height below the stop
-	// block.
-	roleBehind
+	// roleReconnect disconnects without answering and reconnects under the
+	// same address before the round ends.
+	roleReconnect
 )
 
 // TestUncheckpointedNeedsQuorum checks when headers served by one peer get
 // written. The one reply agrees with our tip but carries a filter hash no
 // other peer confirmed. A peer that disconnects during the round counts toward
-// the quorum, so the lone reply isn't written while one does, and the silent
-// peers that announced the stop block are dropped. Peers that stay connected
-// without answering don't count, so they can't hold sync back.
+// the quorum, even if it reconnects before the round ends, so the lone reply
+// isn't written while one does. Peers that stay connected without answering
+// don't count, so they can't hold sync back.
 func TestUncheckpointedNeedsQuorum(t *testing.T) {
 	t.Parallel()
 
@@ -49,20 +49,17 @@ func TestUncheckpointedNeedsQuorum(t *testing.T) {
 		written bool
 	}{
 		{
-			name:    "silent peers have the block",
+			name:    "silent peers",
 			others:  []quorumRole{roleSilent, roleSilent},
 			written: true,
 		},
 		{
-			name:    "silent peers are behind",
-			others:  []quorumRole{roleBehind, roleBehind},
-			written: true,
+			name:   "a peer disconnects",
+			others: []quorumRole{roleGone, roleSilent},
 		},
 		{
-			name: "a peer disconnects",
-			others: []quorumRole{
-				roleGone, roleSilent, roleBehind,
-			},
+			name:   "a peer reconnects",
+			others: []quorumRole{roleReconnect, roleSilent},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -111,30 +108,24 @@ func testUncheckpointedNeedsQuorum(t *testing.T, others []quorumRole,
 		FilterHashes:     []*chainhash.Hash{&forged},
 	}
 	scripts := map[string][]wire.Message{quorumPeerAddr(0): {lone}}
-	before := []cfHeaderPeer{{addr: quorumPeerAddr(0), height: blockTip}}
+	before := []cfHeaderPeer{{addr: quorumPeerAddr(0), id: 1}}
 	after := before
-	var wantDropped []string
 	for i, role := range others {
-		peer := cfHeaderPeer{addr: quorumPeerAddr(i + 1)}
+		peer := cfHeaderPeer{
+			addr: quorumPeerAddr(i + 1), id: int32(i + 2),
+		}
+		before = append(before, peer)
 		switch role {
 		case roleGone:
-			peer.height = blockTip
-			before = append(before, peer)
 			continue
 
 		case roleSilent:
-			peer.height = blockTip
-			wantDropped = append(wantDropped, peer.addr)
+			scripts[peer.addr] = nil
 
-		case roleBehind:
-			peer.height = blockTip - 1
+		case roleReconnect:
+			peer.id += 100
 		}
-		scripts[peer.addr] = nil
-		before = append(before, peer)
 		after = append(after, peer)
-	}
-	if written {
-		wantDropped = nil
 	}
 	bm.cfg.Broadcaster = newScriptedBroadcaster(scripts)
 
@@ -183,7 +174,7 @@ func testUncheckpointedNeedsQuorum(t *testing.T, others []quorumRole,
 	mu.Lock()
 	defer mu.Unlock()
 	require.Empty(t, banned)
-	require.ElementsMatch(t, wantDropped, disconnected)
+	require.Empty(t, disconnected)
 
 	tip, height, tipErr := cfStore.ChainTip()
 	require.NoError(t, tipErr)
@@ -245,9 +236,9 @@ func TestUncheckpointedQuorumHoldsAcrossRetries(t *testing.T) {
 		calls int
 	)
 	all := []cfHeaderPeer{
-		{addr: quorumPeerAddr(0), height: blockTip},
-		{addr: quorumPeerAddr(1), height: blockTip},
-		{addr: quorumPeerAddr(2), height: blockTip},
+		{addr: quorumPeerAddr(0), id: 1},
+		{addr: quorumPeerAddr(1), id: 2},
+		{addr: quorumPeerAddr(2), id: 3},
 	}
 	bm.cfg.CFHeaderPeers = func() []cfHeaderPeer {
 		mu.Lock()
@@ -289,44 +280,43 @@ func TestUncheckpointedQuorumHoldsAcrossRetries(t *testing.T) {
 }
 
 // TestCFHeaderQuorum checks the quorum rule for any set of peers: a peer that
-// answered or disconnected counts, a peer still connected that didn't answer
-// doesn't, only those of them that announced the stop block are dropped, and
-// one reply is never enough while another peer counts.
+// answered counts, a peer that disconnected counts even if it reconnected, a
+// peer still connected that didn't answer doesn't, and one reply is never
+// enough while another peer counts.
 func TestCFHeaderQuorum(t *testing.T) {
 	t.Parallel()
 
 	rapid.Check(t, func(t *rapid.T) {
-		const stopHeight = 100
-
 		var before, after []cfHeaderPeer
 		answered := make(map[string]struct{})
 		counted := 0
-		var wantSilent []string
 
 		numPeers := rapid.IntRange(0, 8).Draw(t, "peers")
 		for i := 0; i < numPeers; i++ {
-			addr := quorumPeerAddr(i)
-			height := int32(rapid.IntRange(
-				stopHeight-2, stopHeight+2,
-			).Draw(t, "height"))
-			peer := cfHeaderPeer{addr: addr, height: height}
+			peer := cfHeaderPeer{
+				addr: quorumPeerAddr(i), id: int32(i),
+			}
 			before = append(before, peer)
 
-			gone := rapid.Bool().Draw(t, "gone")
-			if !gone {
+			// A peer is still up, gone, or back on a new
+			// connection.
+			state := rapid.IntRange(0, 2).Draw(t, "state")
+			switch state {
+			case 0:
+				after = append(after, peer)
+
+			case 2:
+				peer.id += 100
 				after = append(after, peer)
 			}
 
 			switch {
 			case rapid.Bool().Draw(t, "answered"):
-				answered[addr] = struct{}{}
+				answered[peer.addr] = struct{}{}
 				counted++
 
-			case gone:
+			case state != 0:
 				counted++
-
-			case height >= stopHeight:
-				wantSilent = append(wantSilent, addr)
 			}
 		}
 
@@ -337,11 +327,8 @@ func TestCFHeaderQuorum(t *testing.T) {
 			counted++
 		}
 
-		need, silent := cfHeaderQuorum(
-			before, after, answered, stopHeight,
-		)
+		need := cfHeaderQuorum(before, after, answered)
 		require.Equal(t, counted/2+1, need)
-		require.ElementsMatch(t, wantSilent, silent)
 		if counted > 1 {
 			require.Greater(t, need, 1)
 		}
@@ -354,25 +341,31 @@ func TestCFHeaderQuorumUnknownPeers(t *testing.T) {
 	t.Parallel()
 
 	answered := map[string]struct{}{"a": {}, "b": {}, "c": {}}
-	need, silent := cfHeaderQuorum(nil, nil, answered, 10)
-	require.Equal(t, 2, need)
-	require.Empty(t, silent)
+	require.Equal(t, 2, cfHeaderQuorum(nil, nil, answered))
 
 	cfg := &blockManagerCfg{}
 	require.Nil(t, cfg.cfHeaderPeers())
 }
 
 // TestHoldQuorum checks that a round's quorum binds the rounds after it until
-// a round writes or the hold lapses, whatever stop block they're for.
+// a round writes or the hold lapses, whatever stop block they're for, and that
+// rounds needing no more don't extend it.
 func TestHoldQuorum(t *testing.T) {
 	t.Parallel()
 
 	c := &cfHeaderSync{}
 
-	// A failed round needing three holds later rounds at three.
+	// A failed round needing three holds later rounds at three, and those
+	// rounds don't move the deadline.
 	require.Equal(t, 3, c.holdQuorum(3))
+	until := c.quorumHeldUntil
 	require.Equal(t, 3, c.holdQuorum(1))
+	require.Equal(t, 3, c.holdQuorum(3))
+	require.Equal(t, until, c.quorumHeldUntil)
+
+	// A round needing more raises the hold and starts it again.
 	require.Equal(t, 4, c.holdQuorum(4))
+	require.True(t, c.quorumHeldUntil.After(until))
 
 	// Once the hold lapses, a round starts from its own quorum.
 	c.quorumHeldUntil = time.Now().Add(-time.Second)

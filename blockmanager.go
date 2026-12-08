@@ -100,7 +100,8 @@ const (
 	cfHeaderCollectTries = 3
 
 	// cfHeaderQuorumHold is how long the quorum of an uncheckpointed
-	// cfheaders round that didn't write applies to the rounds after it.
+	// cfheaders round that didn't write applies to the rounds after it,
+	// counted from the round that set it.
 	// It's longer than a permanent peer takes to reconnect, so the peers a
 	// failed round lost can come back before the quorum lapses.
 	cfHeaderQuorumHold = 30 * time.Second
@@ -213,10 +214,11 @@ type blockManagerCfg struct {
 	// sanity check compact filter headers and checkpoints.
 	Broadcaster querysyncwm.Broadcaster
 
-	// CFHeaderPeers returns the peers a Broadcast goes to, with the
-	// height each last announced. Uncheckpointed filter headers are only
-	// written once a majority of the peers that can answer agree on them.
-	// If nil, the peers that answer are taken to be every peer asked.
+	// CFHeaderPeers returns the connections a Broadcast goes to.
+	// Uncheckpointed filter headers are only written once a majority of
+	// the peers that answered or disconnected during the round agree on
+	// them. If nil, the peers that answer are taken to be every peer
+	// asked.
 	CFHeaderPeers func() []cfHeaderPeer
 }
 

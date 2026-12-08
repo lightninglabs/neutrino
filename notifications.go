@@ -409,14 +409,14 @@ func (s *ChainService) eligiblePeers() []querysyncwm.Peer {
 	return peers
 }
 
-// cfHeaderPeers returns the peers eligiblePeers returns, which are the peers a
-// Broadcast goes to, with the height each last announced.
+// cfHeaderPeers returns the connections a Broadcast goes to, which are the
+// peers Peers returns.
 func (s *ChainService) cfHeaderPeers() []cfHeaderPeer {
 	peers := s.Peers()
 
 	out := make([]cfHeaderPeer, len(peers))
 	for i, sp := range peers {
-		out[i] = cfHeaderPeer{addr: sp.Addr(), height: sp.LastBlock()}
+		out[i] = cfHeaderPeer{addr: sp.Addr(), id: sp.ID()}
 	}
 
 	return out
