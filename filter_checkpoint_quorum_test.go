@@ -172,3 +172,54 @@ func testCheckpointsCountPeersDroppedInResolution(t *testing.T) {
 	})
 	require.Empty(t, bm.cfSync.getCheckpts(&stop, wire.GCSFilterRegular))
 }
+
+// TestCheckpointsCountPeersGoneBetweenRounds has three peers serve the same
+// checkpoints, and then two of them disconnect before the next checkpoint
+// round. The lone answer of that round must not be returned: the peers of the
+// last round still count, even though they answered it and left between
+// rounds.
+func TestCheckpointsCountPeersGoneBetweenRounds(t *testing.T) {
+	t.Parallel()
+
+	stop := chainhash.Hash{0x51}
+	reply := &wire.MsgCFCheckpt{
+		FilterType:    wire.GCSFilterRegular,
+		StopHash:      stop,
+		FilterHeaders: []*chainhash.Hash{{0x01}, {0x02}},
+	}
+	all := []cfHeaderPeer{
+		{addr: quorumPeerAddr(0), id: 1},
+		{addr: quorumPeerAddr(1), id: 2},
+		{addr: quorumPeerAddr(2), id: 3},
+	}
+	var (
+		mu     sync.Mutex
+		second bool
+	)
+	cfg := &blockManagerCfg{
+		CFHeaderPeers: func() []cfHeaderPeer {
+			mu.Lock()
+			defer mu.Unlock()
+			if second {
+				return all[:1]
+			}
+			return all
+		},
+	}
+	c := &cfHeaderSync{cfg: cfg}
+
+	scripts := make(map[string][]wire.Message)
+	for _, peer := range all {
+		scripts[peer.addr] = []wire.Message{reply}
+	}
+	cfg.Broadcaster = newScriptedBroadcaster(scripts)
+	require.Len(t, c.getCheckpts(&stop, wire.GCSFilterRegular), 3)
+
+	mu.Lock()
+	second = true
+	mu.Unlock()
+	cfg.Broadcaster = newScriptedBroadcaster(
+		map[string][]wire.Message{quorumPeerAddr(0): {reply}},
+	)
+	require.Empty(t, c.getCheckpts(&stop, wire.GCSFilterRegular))
+}

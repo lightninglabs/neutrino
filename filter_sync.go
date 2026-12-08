@@ -1542,10 +1542,7 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	for peer := range checkpoints {
 		answered[peer] = struct{}{}
 	}
-	need := cfHeaderQuorum(
-		c.departedPeers(), asked, c.cfg.cfHeaderPeers(), answered,
-		time.Now(),
-	)
+	need := c.quorum(asked, c.cfg.cfHeaderPeers(), answered, time.Now())
 	if len(checkpoints) < need {
 		log.Warnf("Only %d peers served checkpoints up to %v, need %d",
 			len(checkpoints), lastHash, need)
