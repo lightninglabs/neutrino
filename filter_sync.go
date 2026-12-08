@@ -1029,30 +1029,37 @@ func storeMismatchErr(stored chainhash.Hash, height uint32,
 
 // checkPrevFilterHeaders decides what a set of cfheaders replies that start
 // right above our filter tip says about the peers. A reply whose
-// PrevFilterHeader isn't our tip only proves the peer wrong if some other peer
-// agrees with our tip. If none does, the evidence is against our store, not
-// against any peer, so we blame nobody: when two or more replies all agree
-// with each other, we return errStoreDisagreesWithPeers, as resolveConflict
-// does for checkpoints, and otherwise a plain error so the caller retries. A
-// single reply is not enough to tell the user to remove their store. It
-// returns the peers to ban, which is empty unless some peer agrees with our
-// tip.
+// PrevFilterHeader isn't our tip only proves the peer wrong if more peers
+// agree with our tip than disagree with it: the word of one peer is not enough
+// to ban several. If the peers that agree are not the majority, we blame
+// nobody and return an error so the caller retries. If none agree, the
+// evidence is against our store, not against any peer: when two or more
+// replies all agree with each other, we return errStoreDisagreesWithPeers, as
+// resolveConflict does for checkpoints, and otherwise a plain error. A single
+// reply is not enough to tell the user to remove their store. It returns the
+// peers to ban, which is empty unless the peers agreeing with our tip are the
+// majority.
 func checkPrevFilterHeaders(headers map[string]*wire.MsgCFHeaders,
 	filterTip chainhash.Hash, filterHeight uint32) ([]string, error) {
 
 	var (
-		wrong  []string
-		agreed bool
+		wrong    []string
+		agreeing int
 	)
 	for peer, msg := range headers {
 		if msg.PrevFilterHeader == filterTip {
-			agreed = true
+			agreeing++
 			continue
 		}
 		wrong = append(wrong, peer)
 	}
-	if agreed || len(wrong) == 0 {
+	if len(wrong) == 0 || agreeing > len(wrong) {
 		return wrong, nil
+	}
+	if agreeing > 0 {
+		return nil, fmt.Errorf("%d peers agree with filter tip %v at "+
+			"height %d and %d don't, not enough to blame either",
+			agreeing, filterTip, filterHeight, len(wrong))
 	}
 
 	if len(wrong) == 1 {

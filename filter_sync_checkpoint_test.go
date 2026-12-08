@@ -421,10 +421,11 @@ func testUncheckpointedFetchWrongStoreTip(t *testing.T, storeWrong bool) {
 }
 
 // TestCheckPrevFilterHeadersBlamesOnEvidence checks, for any set of replies,
-// that a peer is only blamed for its PrevFilterHeader when another peer
-// agrees with our filter tip, that a peer agreeing with our tip is never
-// blamed, and that two or more replies which all agree with each other but
-// not with our tip report the store.
+// that peers are only blamed for their PrevFilterHeader when more peers agree
+// with our filter tip than disagree, that a peer agreeing with our tip is never
+// blamed, that nobody is blamed when the peers agreeing with our tip are not
+// the majority, and that two or more replies which all agree with each other
+// but not with our tip report the store.
 func TestCheckPrevFilterHeadersBlamesOnEvidence(t *testing.T) {
 	t.Parallel()
 
@@ -454,9 +455,14 @@ func TestCheckPrevFilterHeadersBlamesOnEvidence(t *testing.T) {
 			require.NotEqual(t, tip, headers[peer].PrevFilterHeader)
 		}
 		switch {
-		case agreeing > 0:
+		case agreeing > numPeers-agreeing:
 			require.NoError(t, err)
 			require.Len(t, wrong, numPeers-agreeing)
+
+		case agreeing > 0:
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errStoreDisagreesWithPeers)
+			require.Empty(t, wrong)
 
 		case len(served) == 1 && numPeers > 1:
 			require.ErrorIs(t, err, errStoreDisagreesWithPeers)
