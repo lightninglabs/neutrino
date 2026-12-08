@@ -65,6 +65,14 @@ type cfHeaderSync struct {
 	// cfheaders round to when it stops counting toward the quorum. It's
 	// cleared on a write and only touched by the filter sync goroutine.
 	departed map[string]time.Time
+
+	// lastRound holds the connections of the last round that counted
+	// peers for the quorum, the ones we asked and the ones up once it
+	// ended, and lastRoundAt when it ended. A write doesn't clear them, so
+	// a peer that left after the round that wrote still counts in the
+	// next. Only the filter sync goroutine touches them.
+	lastRound   []cfHeaderPeer
+	lastRoundAt time.Time
 }
 
 // filterSyncLoop runs regular filter header sync. It must be run as a
@@ -254,10 +262,7 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	// we write them, so we only write once a majority of the peers that
 	// can answer stand behind them. Otherwise whichever peer answered
 	// first would decide our filter tip on its own.
-	need := cfHeaderQuorum(
-		c.departedPeers(), asked, c.cfg.cfHeaderPeers(), answered,
-		time.Now(),
-	)
+	need := c.quorum(asked, c.cfg.cfHeaderPeers(), answered, time.Now())
 
 	// Ban any peer that responds with the wrong prev filter header, as
 	// long as more peers agree with our tip than disagree.
@@ -1537,10 +1542,7 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	for peer := range checkpoints {
 		answered[peer] = struct{}{}
 	}
-	need := cfHeaderQuorum(
-		c.departedPeers(), asked, c.cfg.cfHeaderPeers(), answered,
-		time.Now(),
-	)
+	need := c.quorum(asked, c.cfg.cfHeaderPeers(), answered, time.Now())
 	if len(checkpoints) < need {
 		log.Warnf("Only %d peers served checkpoints up to %v, need %d",
 			len(checkpoints), lastHash, need)
@@ -1556,6 +1558,50 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 type cfHeaderPeer struct {
 	addr string
 	id   int32
+}
+
+// quorum returns how many peers must agree on what a round fetched, as
+// cfHeaderQuorum does, and also counts the connections of the last round that
+// are gone now. A peer that answered one round and disconnected before the
+// next one started counts until cfHeaderQuorumHold after the last round ended,
+// as a peer that disconnected during a round does. Otherwise, once the other
+// peers leave between rounds, the next round would go to whoever is left on
+// its own. Every round that counts peers goes through here, so none can miss
+// the peers that left between rounds.
+func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
+	answered map[string]struct{}, now time.Time) int {
+
+	departed := c.departedPeers()
+	seen := make(map[cfHeaderPeer]struct{}, len(before)+len(after))
+	for _, peer := range before {
+		seen[peer] = struct{}{}
+	}
+	for _, peer := range after {
+		seen[peer] = struct{}{}
+	}
+
+	until := c.lastRoundAt.Add(cfHeaderQuorumHold)
+	for _, peer := range c.lastRound {
+		if _, ok := seen[peer]; ok {
+			continue
+		}
+		if _, ok := answered[peer.addr]; ok {
+			continue
+		}
+		if departed[peer.addr].Before(until) {
+			departed[peer.addr] = until
+		}
+	}
+
+	need := cfHeaderQuorum(departed, before, after, answered, now)
+
+	c.lastRound = c.lastRound[:0]
+	for peer := range seen {
+		c.lastRound = append(c.lastRound, peer)
+	}
+	c.lastRoundAt = now
+
+	return need
 }
 
 // cfHeaderQuorum returns how many peers must agree on uncheckpointed filter
