@@ -182,8 +182,9 @@ func testUncheckpointedNeedsQuorum(t *testing.T, others []quorumRole,
 		require.NoError(t, err)
 		require.Equal(t, uint32(blockTip), height)
 
-		// A write leaves no quorum held for the next round.
-		require.True(t, bm.cfSync.quorumHeldUntil.IsZero())
+		// A write leaves no departed peers counting toward the next
+		// round.
+		require.Empty(t, bm.cfSync.departed)
 		return
 	}
 
@@ -194,9 +195,9 @@ func testUncheckpointedNeedsQuorum(t *testing.T, others []quorumRole,
 
 // TestUncheckpointedQuorumHoldsAcrossRetries has the other peers disconnect
 // during a round in which only one peer answers, so that round needs two
-// agreeing replies and fails. When the round is retried for the same stop
-// block, the lone peer is all that's left, and its reply must still not be
-// written: the retry has to keep the quorum the first round required.
+// agreeing replies and fails. When the round is retried, the lone peer is all
+// that's left, and its reply must still not be written: the peers that left
+// still count.
 func TestUncheckpointedQuorumHoldsAcrossRetries(t *testing.T) {
 	t.Parallel()
 
@@ -327,7 +328,10 @@ func TestCFHeaderQuorum(t *testing.T) {
 			counted++
 		}
 
-		need := cfHeaderQuorum(before, after, answered)
+		need := cfHeaderQuorum(
+			make(map[string]time.Time), before, after, answered,
+			time.Now(),
+		)
 		require.Equal(t, counted/2+1, need)
 		if counted > 1 {
 			require.Greater(t, need, 1)
@@ -341,38 +345,81 @@ func TestCFHeaderQuorumUnknownPeers(t *testing.T) {
 	t.Parallel()
 
 	answered := map[string]struct{}{"a": {}, "b": {}, "c": {}}
-	require.Equal(t, 2, cfHeaderQuorum(nil, nil, answered))
+	departed := make(map[string]time.Time)
+	require.Equal(
+		t, 2, cfHeaderQuorum(departed, nil, nil, answered, time.Now()),
+	)
 
 	cfg := &blockManagerCfg{}
 	require.Nil(t, cfg.cfHeaderPeers())
 }
 
-// TestHoldQuorum checks that a round's quorum binds the rounds after it until
-// a round writes or the hold lapses, whatever stop block they're for, and that
-// rounds needing no more don't extend it.
-func TestHoldQuorum(t *testing.T) {
+// TestCFHeaderQuorumRemembersDeparted checks that a peer that disconnected
+// keeps counting in later rounds until it answers, is asked again and stays
+// connected, or cfHeaderQuorumHold passes, and that peers that leave in turns
+// all count.
+func TestCFHeaderQuorumRemembersDeparted(t *testing.T) {
 	t.Parallel()
 
-	c := &cfHeaderSync{}
+	a := cfHeaderPeer{addr: "a", id: 1}
+	b := cfHeaderPeer{addr: "b", id: 2}
+	c := cfHeaderPeer{addr: "c", id: 3}
+	only := func(addrs ...string) map[string]struct{} {
+		out := make(map[string]struct{})
+		for _, addr := range addrs {
+			out[addr] = struct{}{}
+		}
+		return out
+	}
 
-	// A failed round needing three holds later rounds at three, and those
-	// rounds don't move the deadline.
-	require.Equal(t, 3, c.holdQuorum(3))
-	until := c.quorumHeldUntil
-	require.Equal(t, 3, c.holdQuorum(1))
-	require.Equal(t, 3, c.holdQuorum(3))
-	require.Equal(t, until, c.quorumHeldUntil)
+	start := time.Now()
+	at := start.Add
+	departed := make(map[string]time.Time)
+	all := []cfHeaderPeer{a, b, c}
 
-	// A round needing more raises the hold and starts it again.
-	require.Equal(t, 4, c.holdQuorum(4))
-	require.True(t, c.quorumHeldUntil.After(until))
+	// b and c leave while a answers: three count.
+	need := cfHeaderQuorum(
+		departed, all, []cfHeaderPeer{a}, only("a"), at(0),
+	)
+	require.Equal(t, 2, need)
 
-	// Once the hold lapses, a round starts from its own quorum.
-	c.quorumHeldUntil = time.Now().Add(-time.Second)
-	require.Equal(t, 1, c.holdQuorum(1))
+	// The next round only reaches a, and b and c still count.
+	need = cfHeaderQuorum(
+		departed, []cfHeaderPeer{a}, []cfHeaderPeer{a}, only("a"),
+		at(time.Second),
+	)
+	require.Equal(t, 2, need)
 
-	// A write releases the hold at once.
-	require.Equal(t, 2, c.holdQuorum(2))
-	c.releaseQuorum()
-	require.Equal(t, 1, c.holdQuorum(1))
+	// b comes back on a new connection, is asked, and stays silent, so it
+	// no longer counts. c still does.
+	b2 := cfHeaderPeer{addr: "b", id: 4}
+	need = cfHeaderQuorum(
+		departed, []cfHeaderPeer{a, b2}, []cfHeaderPeer{a, b2},
+		only("a"), at(2*time.Second),
+	)
+	require.Equal(t, 2, need)
+	require.NotContains(t, departed, "b")
+
+	// a leaves too, while b2 answers. a and c count with b.
+	need = cfHeaderQuorum(
+		departed, []cfHeaderPeer{a, b2}, []cfHeaderPeer{b2},
+		only("b"), at(3*time.Second),
+	)
+	require.Equal(t, 2, need)
+
+	// Once the hold passes for c but not for a, only a and b count.
+	need = cfHeaderQuorum(
+		departed, []cfHeaderPeer{b2}, []cfHeaderPeer{b2}, only("b"),
+		at(cfHeaderQuorumHold+time.Second),
+	)
+	require.Equal(t, 2, need)
+	require.NotContains(t, departed, "c")
+
+	// And once it passes for a, b answers alone.
+	need = cfHeaderQuorum(
+		departed, []cfHeaderPeer{b2}, []cfHeaderPeer{b2}, only("b"),
+		at(cfHeaderQuorumHold+4*time.Second),
+	)
+	require.Equal(t, 1, need)
+	require.Empty(t, departed)
 }

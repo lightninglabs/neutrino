@@ -99,11 +99,11 @@ const (
 	// dropping out of the round.
 	cfHeaderCollectTries = 3
 
-	// cfHeaderQuorumHold is how long the quorum of an uncheckpointed
-	// cfheaders round that didn't write applies to the rounds after it,
-	// counted from the round that set it.
-	// It's longer than a permanent peer takes to reconnect, so the peers a
-	// failed round lost can come back before the quorum lapses.
+	// cfHeaderQuorumHold is how long a peer that disconnected during an
+	// uncheckpointed cfheaders round keeps counting toward the quorum of
+	// the rounds after it. It's longer than a permanent peer takes to
+	// reconnect, so a peer that left can come back and answer before it
+	// stops counting.
 	cfHeaderQuorumHold = 30 * time.Second
 )
 
