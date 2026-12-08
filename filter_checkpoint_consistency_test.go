@@ -274,7 +274,7 @@ func testResolveConflictKeepsSilentPeersList(t *testing.T) {
 			honestPeer: honestCPs, forgedPeer: forgedCPs,
 		}, cfStore, wire.GCSFilterRegular,
 	)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "got mismatched checkpoints")
 	require.Empty(t, good)
 
 	mu.Lock()
