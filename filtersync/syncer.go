@@ -630,6 +630,11 @@ func (s *Syncer) resolveConflict() (syncState, []Effect) {
 func (s *Syncer) handleConflictResolved(
 	e ConflictResolved) (syncState, []Effect) {
 
+	// The retry resolves the cached checkpoints again until the block tip
+	// moves past them. They still hold the lists of peers the resolution
+	// disconnected or banned, and a list kept without proof against it
+	// keeps the conflict open, so a failed resolution can repeat until
+	// then.
 	if e.Err != nil {
 		log.Warnf("got error attempting to determine correct "+
 			"cfheader checkpoints: %v, trying again", e.Err)
