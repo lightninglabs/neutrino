@@ -28,9 +28,10 @@ majority.
 | `tcFilterTipQuorum3v2` | shipped rule, three honest and two byzantine | no bug |
 | `tcFilterTipAnyReply` | write whatever the replies agree on | forged write |
 | `tcFilterTipNoHold` | quorum per round, peers that left forgotten | forged write |
+| `tcFilterTipForgetDropped` | shipped rule, peers dropped during mismatch resolution forgotten | forged write |
 | `tcFilterTipLag` | shipped rule, honest peers may lack the block | forged write |
 
-The last three run rules we know fall short, so the suite shows the model can
+The last four run rules we know fall short, so the suite shows the model can
 tell each part of the shipped rule apart from its absence. `tcFilterTipLag` is
 the limit the quorum doesn't close: if no honest peer has the block yet when we
 ask, the only peers able to answer are the ones that aren't honest.

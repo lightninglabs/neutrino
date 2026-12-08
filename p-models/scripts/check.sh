@@ -49,7 +49,7 @@ check_model() {
     echo "" >&2
     echo "=== Checking ${name} ===" >&2
 
-    rm -rf "${REPO_ROOT}/PGenerated"
+    rm -rf "${REPO_ROOT}/PGenerated" "${REPO_ROOT}/PCheckerOutput"
     p compile -pp "$project" >&2
 
     timeout "$TIMEOUT" p check "${BUILD_DIR}/${dll}" \
@@ -63,21 +63,34 @@ run_model() {
     local out
 
     out="$(check_model "$@")"
+    if ! grep -q "Found [0-9]* bug" <<<"$out"; then
+        echo "FAIL: $1 gave no verdict within ${TIMEOUT}s" >&2
+        exit 1
+    fi
     if ! grep -q "Found 0 bugs" <<<"$out"; then
         echo "FAIL: $1 found a bug" >&2
         exit 1
     fi
 }
 
-# run_model_expect_bug fails unless the test case finds a bug. It's for the
-# configurations that run a rule we know is wrong, so the model is shown able
-# to tell the difference.
+# run_model_expect_bug fails unless the test case finds a bug whose trace
+# contains the given text. It's for the configurations that run a rule we know
+# is wrong, so the model is shown able to tell the difference, and the text
+# makes sure it's the bug we expect rather than any assertion.
 run_model_expect_bug() {
+    local expect="$1"
     local out
 
+    shift
     out="$(check_model "$@")"
     if ! grep -q "Found 1 bug" <<<"$out"; then
         echo "FAIL: $1 found no bug, expected one" >&2
+        exit 1
+    fi
+    if ! grep -qs "$expect" \
+        "${REPO_ROOT}"/PCheckerOutput/BugFinding/*.txt; then
+
+        echo "FAIL: $1 found a bug other than: $expect" >&2
         exit 1
     fi
 }
@@ -100,8 +113,11 @@ for testcase in tcFilterTipQuorum2v1 tcFilterTipQuorum3v2; do
         "NeutrinoFilterTipModels.dll" "$testcase"
 done
 
-for testcase in tcFilterTipAnyReply tcFilterTipNoHold tcFilterTipLag; do
-    run_model_expect_bug "filter tip ${testcase}" \
+for testcase in tcFilterTipAnyReply tcFilterTipNoHold \
+    tcFilterTipForgetDropped tcFilterTipLag; do
+
+    run_model_expect_bug "wrote forged filter header" \
+        "filter tip ${testcase}" \
         "${PROJECT_DIR}/neutrinofiltertip/infra.pproj" \
         "NeutrinoFilterTipModels.dll" "$testcase"
 done

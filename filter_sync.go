@@ -254,11 +254,9 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	// we write them, so we only write once a majority of the peers that
 	// can answer stand behind them. Otherwise whichever peer answered
 	// first would decide our filter tip on its own.
-	if c.departed == nil {
-		c.departed = make(map[string]time.Time)
-	}
 	need := cfHeaderQuorum(
-		c.departed, asked, c.cfg.cfHeaderPeers(), answered, time.Now(),
+		c.departedPeers(), asked, c.cfg.cfHeaderPeers(), answered,
+		time.Now(),
 	)
 
 	// Ban any peer that responds with the wrong prev filter header, as
@@ -1205,6 +1203,13 @@ func (c *cfHeaderSync) banAndDisconnect(invalidPeers,
 			len(unresponsivePeers))
 	}
 	for _, peer := range unresponsivePeers {
+		// We drop the peer without proof it served anything wrong,
+		// so it still counts toward the uncheckpointed cfheaders
+		// quorum for a while, as if it had left during the round.
+		// Otherwise a round right after could count only the peers
+		// it disagreed with.
+		c.departedPeers()[peer] = time.Now().Add(cfHeaderQuorumHold)
+
 		err := c.cfg.DisconnectPeer(peer)
 		if err != nil {
 			log.Errorf("Unable to disconnect peer %v: %v", peer,
@@ -1574,6 +1579,16 @@ func cfHeaderQuorum(departed map[string]time.Time, before,
 	}
 
 	return counted/2 + 1
+}
+
+// departedPeers returns the peers that left during recent uncheckpointed
+// cfheaders rounds, creating the map on first use.
+func (c *cfHeaderSync) departedPeers() map[string]time.Time {
+	if c.departed == nil {
+		c.departed = make(map[string]time.Time)
+	}
+
+	return c.departed
 }
 
 // cfHeaderPeers returns the peers a Broadcast is about to go to, or nil if the
