@@ -1003,21 +1003,23 @@ func (c *cfHeaderSync) resolveConflict(
 		return nil, err
 	}
 
-	// Drop peers that supplied checkpoints but failed to answer the
-	// follow-up header query without banning them.
+	// Disconnect peers that supplied checkpoints but failed to answer the
+	// follow-up header query, without banning them. Their checkpoints stay
+	// in the comparison below: a missing answer doesn't show a list to be
+	// wrong, so the peers left can't outvote it by default. If it still
+	// disagrees with them, we return an error and try again, rather than
+	// take the word of whoever stayed.
 	for peer := range checkpoints {
 		if _, ok := headers[peer]; !ok {
 			if err := c.cfg.DisconnectPeer(peer); err != nil {
 				log.Errorf("Unable to disconnect peer %v: %v",
 					peer, err)
 			}
-			delete(checkpoints, peer)
 		}
 	}
 
-	// Check sanity again. If we're sane, return a matching checkpoint
-	// list. If not, return an error and download checkpoints from
-	// remaining peers.
+	// Check sanity again. If every list left agrees, return it. If not,
+	// return an error and download checkpoints again.
 	heightDiff, err = filtersync.CheckCFCheckptSanity(checkpoints, store)
 	if err != nil {
 		return nil, err
@@ -1147,6 +1149,10 @@ func checkPrevFilterHeaders(headers map[string]*wire.MsgCFHeaders,
 // resolveCFHeaderMismatches removes conflicting peers before advancing to the
 // next filter hash. A first pass can remove nonresponders while responsive
 // peers still disagree, so each height is checked again until it agrees.
+//
+// Only a banned peer's list is removed from checkpoints. A peer that missed
+// the filter query is disconnected and its headers dropped, but its
+// checkpoints stay, since nothing showed them to be wrong.
 func (c *cfHeaderSync) resolveCFHeaderMismatches(
 	headers map[string]*wire.MsgCFHeaders,
 	checkpoints map[string][]*chainhash.Hash, startHeight uint32,
@@ -1169,6 +1175,8 @@ func (c *cfHeaderSync) resolveCFHeaderMismatches(
 			)
 			for _, peer := range actedOn {
 				delete(headers, peer)
+			}
+			for _, peer := range invalid {
 				delete(checkpoints, peer)
 			}
 			if len(headers) == before {

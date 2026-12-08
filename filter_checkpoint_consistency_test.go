@@ -3,6 +3,7 @@ package neutrino
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -190,4 +191,94 @@ func TestServesOwnCheckpoints(t *testing.T) {
 		}
 		require.False(t, servesOwnCheckpoints(msg, mine, k, genesis))
 	})
+}
+
+// TestResolveConflictKeepsSilentPeersList has two peers serve checkpoint lists
+// that differ at one index. The peer with the forged list answers the
+// follow-up cfheaders query with headers that reproduce it, and the honest
+// peer doesn't answer at all. The forged list is the only one backed by
+// headers, but a missing answer doesn't show the honest list to be wrong, so
+// resolution must not return the forged list. It must return an error, ban
+// nobody, and disconnect the silent peer.
+func TestResolveConflictKeepsSilentPeersList(t *testing.T) {
+	t.Parallel()
+
+	// The silent peer makes the follow-up query wait out its timeout, so
+	// we run in a bubble.
+	synctest.Test(t, testResolveConflictKeepsSilentPeersList)
+}
+
+func testResolveConflictKeepsSilentPeersList(t *testing.T) {
+	bm, hdrStore, cfStore, err := setupBlockManager(t)
+	require.NoError(t, err)
+
+	genesisBlockHeader, _, err := hdrStore.ChainTip()
+	require.NoError(t, err)
+	genesisFilterHeader, _, err := cfStore.ChainTip()
+	require.NoError(t, err)
+	headers, err := generateHeaders(
+		genesisBlockHeader, genesisFilterHeader, nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, hdrStore.WriteHeaders(headers.blockHeaders[1:]...))
+	require.NoError(t, bm.ResetHeaderState())
+
+	// The forged reply changes one filter hash between checkpoints zero
+	// and one, and the forged list carries the checkpoint at index one
+	// that the changed hash leads to.
+	const k = 1
+	from := uint32(k * wire.CFCheckptInterval)
+	forged := cfHeadersFrom(headers, from, from+wire.MaxCFHeadersPerMsg-1)
+	forged.FilterHashes = append(
+		[]*chainhash.Hash(nil), forged.FilterHashes...,
+	)
+	forged.FilterHashes[5] = &chainhash.Hash{0xba, 0xd}
+
+	header := forged.PrevFilterHeader
+	for _, hash := range forged.FilterHashes[:wire.CFCheckptInterval+1] {
+		header = chainhash.DoubleHashH(append(hash[:], header[:]...))
+	}
+
+	honestCPs := headers.checkpoints
+	forgedCPs := make([]*chainhash.Hash, len(honestCPs))
+	copy(forgedCPs, honestCPs)
+	forgedCPs[k] = &header
+
+	const honestPeer, forgedPeer = "10.0.0.1:8333", "10.0.0.2:8333"
+	require.True(t, servesOwnCheckpoints(
+		forged, forgedCPs, k, *genesisFilterHeader,
+	))
+	bm.cfg.Broadcaster = newScriptedBroadcaster(map[string][]wire.Message{
+		honestPeer: nil, forgedPeer: {forged},
+	})
+
+	var (
+		mu                   sync.Mutex
+		banned, disconnected []string
+	)
+	bm.cfg.BanPeer = func(addr string, _ banman.Reason) error {
+		mu.Lock()
+		defer mu.Unlock()
+		banned = append(banned, addr)
+		return nil
+	}
+	bm.cfg.DisconnectPeer = func(addr string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		disconnected = append(disconnected, addr)
+		return nil
+	}
+
+	good, err := bm.cfSync.resolveConflict(
+		map[string][]*chainhash.Hash{
+			honestPeer: honestCPs, forgedPeer: forgedCPs,
+		}, cfStore, wire.GCSFilterRegular,
+	)
+	require.Error(t, err)
+	require.Empty(t, good)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, banned)
+	require.Equal(t, []string{honestPeer}, disconnected)
 }
