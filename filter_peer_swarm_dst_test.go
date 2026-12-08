@@ -97,7 +97,7 @@ const (
 	cfhSilent
 
 	// cfhDisconnect lets peers disconnect without answering. Honest
-	// peers draw on a budget and come back within cfhMaxHonestDown.
+	// peers draw on a budget and come back within cfhHonestDownSteps.
 	cfhDisconnect
 
 	// cfhReconnect lets peers disconnect and reconnect within the round

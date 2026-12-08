@@ -138,6 +138,13 @@ func TestCFHeaderPeerSwarmDSTSwarm(t *testing.T) {
 			t.Fatalf("swarm seed %d failed after %d runs: %s", i,
 				i+1, result.describe(seed))
 		}
+
+		// Run a sample twice, so a campaign also catches a seed that
+		// wouldn't replay.
+		if i%64 == 0 {
+			require.Equal(t, result, runCFHSwarm(t, seed),
+				"swarm seed %d didn't replay", i)
+		}
 	}
 }
 
@@ -208,6 +215,6 @@ func TestCFHeaderPeerSwarmHonestLag(t *testing.T) {
 	require.NotZero(t, decodeCFHSeed(seed).faults&cfhLag)
 
 	result := runCFHSwarm(t, seed)
-	require.Contains(t, result.Failure, "filterOnHonestChain",
+	require.Contains(t, result.Failure, "forged filter header",
 		result.describe(seed))
 }
