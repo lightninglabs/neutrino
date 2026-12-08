@@ -46,7 +46,7 @@ flowchart LR
 | The quit channel closes | The adapter stops the actor, waits for its last callback, and sends `ErrRescanExit`. |
 | The end block is scanned | The FSM stops in Terminal, and the adapter sends nil. |
 | The ChainService stops | A fetch fails with `ErrShuttingDown` or the subscription closes, whichever comes first. Either ends the FSM in Terminal, and the adapter sends `ErrShuttingDown`. |
-| A header store read fails | The FSM stops in Terminal, and the adapter sends the store's error. A read that finds no header, as after a reorg rolled the store back, is retried instead. |
+| A header store read fails | The FSM stops in Terminal, and the adapter sends the store's error. A read that finds no header, as after a reorg rolled the store back, and a timeout are retried instead, up to eight times in a row; one still failing after that ends the rescan the same way. |
 | `Rescan.Update(options...)` | `AddWatchAddrs` with the same addresses, inputs and `DisableDisconnectedNtfns`. A zero `Rewind` means no rewind, as before. |
 | `Rescan.WaitForShutdown()` | Waits for the adapter goroutine, which ends only after the actor's `WaitForShutdown`. No handler runs once it returns. |
 
@@ -203,7 +203,11 @@ or filter fetch fails, or whose filter fails verification, is reported there
 and retried by the actor after the retry interval, so a caller must not build
 its own retry on it. Three errors end the rescan instead, as they ended the
 legacy loop, and are reported once: a failed or closed subscription, the
-`ErrShutdown` error from a fetch, and a `HeaderStoreError`. A closed
+`ErrShutdown` error from a fetch, and a `HeaderStoreError`. A header
+store read that finds no header, or times out, is retried rather than
+ending the rescan, since a reorg's rollback can race it. It becomes a
+`HeaderStoreError` only once it has been retried eight times in a row, which
+happens on a header file cut short by a crash. A closed
 subscription means the chain shut down, so it ends the rescan with
 `ErrShutdown` when that is set. The state is then `StateTerminal`, and
 `Err` says which error ended it. A

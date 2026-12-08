@@ -486,7 +486,7 @@ func (s *ChainService) prepareCFiltersQuery(blockHash chainhash.Hash,
 	_, height, err := s.BlockHeaders.FetchHeader(&blockHash)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get header for start "+
-			"block=%v: %v", blockHash, err)
+			"block=%v: %w", blockHash, err)
 	}
 
 	bestBlock, err := s.BestBlock()

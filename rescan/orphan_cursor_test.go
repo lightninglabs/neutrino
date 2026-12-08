@@ -1,6 +1,9 @@
 package rescan
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -13,6 +16,9 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/walletdb"
+	_ "github.com/btcsuite/btcwallet/walletdb/bdb"
+	"github.com/lightninglabs/neutrino/blockntfns"
 	"github.com/lightninglabs/neutrino/headerfs"
 	"github.com/stretchr/testify/require"
 )
@@ -308,4 +314,289 @@ func TestDeepReorgDisconnectsArriveAfterWait(t *testing.T) {
 	require.Equal(t, fork.BlockHash(), next.CurStamp.Hash)
 	_, err = next.ProcessEvent(t.Context(), ProcessNextBlockEvent{}, env)
 	require.NoError(t, err)
+}
+
+// shortReadChain fails reads with readErr, which shortReadErr takes from a
+// real flat file store whose file was cut short. Each counter is how many
+// more reads of that kind fail.
+type shortReadChain struct {
+	*mockChainWithTxs
+
+	readErr error
+
+	// height is the height whose by-height reads fail.
+	height atomic.Uint32
+
+	heightFailures atomic.Int32
+	bestFailures   atomic.Int32
+}
+
+func newShortReadChain(t *testing.T, numBlocks int) *shortReadChain {
+	return &shortReadChain{
+		mockChainWithTxs: newMockChainWithTxs(numBlocks),
+		readErr:          shortReadErr(t),
+	}
+}
+
+// shortReadErr returns the error ChainTip gives when the flat file block
+// header store's file ends inside the tip's record, as a crash can leave it:
+// an ErrHeaderNotFound around io.EOF. A by-height read that races a
+// rollback's truncation fails with the same error.
+func shortReadErr(t *testing.T) error {
+	t.Helper()
+
+	dir := t.TempDir()
+	db, err := walletdb.Create(
+		"bdb", filepath.Join(dir, "test.db"), true, 10*time.Second,
+		false,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	store, err := headerfs.NewBlockHeaderStore(
+		dir, db, &chaincfg.SimNetParams,
+	)
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(
+		filepath.Join(dir, "block_headers.bin"),
+		headerfs.BlockHeaderSize/2,
+	))
+
+	_, _, err = store.ChainTip()
+	var notFound *headerfs.ErrHeaderNotFound
+	require.ErrorAs(t, err, &notFound)
+	require.ErrorIs(t, err, io.EOF)
+
+	return err
+}
+
+func (c *shortReadChain) BestBlock() (*headerfs.BlockStamp, error) {
+	if c.bestFailures.Add(-1) >= 0 {
+		return nil, c.readErr
+	}
+
+	return c.mockChainWithTxs.BestBlock()
+}
+
+func (c *shortReadChain) GetBlockHeaderByHeight(height uint32) (
+	*wire.BlockHeader, error) {
+
+	if height == c.height.Load() && c.heightFailures.Add(-1) >= 0 {
+		return nil, c.readErr
+	}
+
+	return c.mockChainWithTxs.GetBlockHeaderByHeight(height)
+}
+
+// TestRescanRetriesShortReadAfterReorg checks that a rescan recovers when the
+// connect of a reorg's replacement block, and then the catch-up step it falls
+// back to, both read the header store short. The connect's by-height read
+// can race the rollback that way. The tip read failing too stands in for any
+// retried miss in the catch-up step; before ChainTip kept its read error,
+// that one ended the rescan.
+func TestRescanRetriesShortReadAfterReorg(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newShortReadChain(t, 3)
+		best, err := chain.BestBlock()
+		require.NoError(t, err)
+		height := uint32(best.Height)
+		stale := *chain.blockHeaders[best.Hash]
+		fork := *chain.blockHeaders[stale.PrevBlock]
+
+		connected := make(chan chainhash.Hash, 2)
+		actor := mustNewRescanActor(t, ActorConfig{
+			Chain:       chain,
+			StartStamp:  *best,
+			StartHeader: stale,
+			Callbacks: Callbacks{
+				OnBlockConnected: func(hash *chainhash.Hash,
+					_ int32, _ time.Time) {
+
+					connected <- *hash
+				},
+			},
+		})
+		actor.Start()
+		defer func() {
+			actor.Stop()
+			actor.WaitForShutdown()
+		}()
+		synctest.Wait()
+
+		chain.mu.Lock()
+		replacement := reorgAbove(
+			t, chain.mockChainWithTxs, best.Height-1, best.Height,
+		)
+		replacementHeader := *chain.blockHeaders[replacement]
+		chain.mu.Unlock()
+
+		// The connect's check that the block is still active reads
+		// short and falls back to Syncing, whose first step reads the
+		// tip short too.
+		chain.height.Store(height)
+		chain.heightFailures.Store(1)
+		chain.bestFailures.Store(1)
+
+		chain.ntfnChan <- blockntfns.NewBlockDisconnected(
+			stale, height, fork,
+		)
+		chain.ntfnChan <- blockntfns.NewBlockConnected(
+			replacementHeader, height,
+		)
+		synctest.Wait()
+
+		state, err := actor.CurrentState(t.Context())
+		require.NoError(t, err)
+		require.IsType(t, &StateSyncing{}, state)
+		require.LessOrEqual(t, chain.heightFailures.Load(), int32(0))
+		require.LessOrEqual(t, chain.bestFailures.Load(), int32(0))
+		require.Empty(t, connected)
+
+		time.Sleep(retryInterval)
+		synctest.Wait()
+		require.Len(t, connected, 1)
+		require.Equal(t, replacement, <-connected)
+
+		chain.mu.Lock()
+		successor := reorgAbove(
+			t, chain.mockChainWithTxs, best.Height, best.Height+1,
+		)
+		nextHeader := *chain.blockHeaders[successor]
+		chain.mu.Unlock()
+		chain.ntfnChan <- blockntfns.NewBlockConnected(
+			nextHeader, height+1,
+		)
+		synctest.Wait()
+
+		require.Len(t, connected, 1)
+		require.Equal(t, successor, <-connected)
+	})
+}
+
+// TestRescanEndsOnLastingShortRead checks that a short read that never
+// clears, as from a header file cut short by a crash, ends the rescan with a
+// HeaderStoreError after maxStoreRetries retries rather than retrying it
+// forever.
+func TestRescanEndsOnLastingShortRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newShortReadChain(t, 3)
+		best, err := chain.BestBlock()
+		require.NoError(t, err)
+		start := *chain.blockHeaders[best.Hash]
+
+		var errs []error
+		actor := mustNewRescanActor(t, ActorConfig{
+			Chain:       chain,
+			StartStamp:  *best,
+			StartHeader: start,
+			OnError: func(err error) {
+				errs = append(errs, err)
+			},
+		})
+		actor.Start()
+		defer func() {
+			actor.Stop()
+			actor.WaitForShutdown()
+		}()
+		synctest.Wait()
+
+		// A new block arrives whose header reads short from here on.
+		// Its connect falls back to Syncing, whose first step fails
+		// on it. That step is not a retry, so it doesn't count, and
+		// the rescan ends on the retry after the last one allowed.
+		chain.mu.Lock()
+		next := reorgAbove(
+			t, chain.mockChainWithTxs, best.Height, best.Height+1,
+		)
+		nextHeader := *chain.blockHeaders[next]
+		chain.mu.Unlock()
+		chain.height.Store(uint32(best.Height) + 1)
+		chain.heightFailures.Store(1 << 30)
+		chain.ntfnChan <- blockntfns.NewBlockConnected(
+			nextHeader, uint32(best.Height)+1,
+		)
+		synctest.Wait()
+
+		for i := 0; i <= maxStoreRetries; i++ {
+			state, err := actor.CurrentState(t.Context())
+			require.NoError(t, err)
+			require.False(t, state.IsTerminal(), "retry %d", i)
+
+			time.Sleep(retryInterval)
+			synctest.Wait()
+		}
+
+		state, err := actor.CurrentState(t.Context())
+		require.NoError(t, err)
+		require.IsType(t, &StateTerminal{}, state)
+
+		var storeError *HeaderStoreError
+		require.ErrorAs(t, actor.Err(), &storeError)
+		require.ErrorIs(t, actor.Err(), io.EOF)
+		require.Len(t, errs, maxStoreRetries+2)
+	})
+}
+
+// TestRescanStoreRetriesReset checks that a step that reads the header store
+// again ends a run of retried misses: two runs of maxStoreRetries retries,
+// with a block scanned between them, don't add up to the cap.
+func TestRescanStoreRetriesReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newShortReadChain(t, 3)
+		best, err := chain.BestBlock()
+		require.NoError(t, err)
+		start := *chain.blockHeaders[best.Hash]
+
+		connected := make(chan chainhash.Hash, 2)
+		actor := mustNewRescanActor(t, ActorConfig{
+			Chain:       chain,
+			StartStamp:  *best,
+			StartHeader: start,
+			Callbacks: Callbacks{
+				OnBlockConnected: func(hash *chainhash.Hash,
+					_ int32, _ time.Time) {
+
+					connected <- *hash
+				},
+			},
+		})
+		actor.Start()
+		defer func() {
+			actor.Stop()
+			actor.WaitForShutdown()
+		}()
+		synctest.Wait()
+
+		// Each new block reads short on its connect, on the step
+		// it falls back to, and on maxStoreRetries retries, then
+		// reads fine on the retry after that.
+		tip := best.Height
+		for run := 0; run < 2; run++ {
+			chain.mu.Lock()
+			next := reorgAbove(
+				t, chain.mockChainWithTxs, tip, tip+1,
+			)
+			nextHeader := *chain.blockHeaders[next]
+			chain.mu.Unlock()
+			tip++
+
+			chain.height.Store(uint32(tip))
+			chain.heightFailures.Store(maxStoreRetries + 2)
+			chain.ntfnChan <- blockntfns.NewBlockConnected(
+				nextHeader, uint32(tip),
+			)
+			synctest.Wait()
+
+			for i := 0; i <= maxStoreRetries; i++ {
+				time.Sleep(retryInterval)
+				synctest.Wait()
+			}
+
+			state, err := actor.CurrentState(t.Context())
+			require.NoError(t, err)
+			require.False(t, state.IsTerminal(), "run %d", run)
+			require.Len(t, connected, 1, "run %d", run)
+			require.Equal(t, next, <-connected)
+		}
+	})
 }

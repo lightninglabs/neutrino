@@ -4,6 +4,7 @@ package neutrino
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"sync"
@@ -270,7 +271,7 @@ func blockFilterMatches(chain ChainSource, ro *rescanOptions,
 		append([]QueryOption{OptimisticBatch()}, ro.queryOptions...)...,
 	)
 	if err != nil {
-		if err == headerfs.ErrHashNotFound {
+		if isHashMiss(err) {
 			// Block has been reorged out from under us.
 			return false, nil, nil
 		}
@@ -285,6 +286,16 @@ func blockFilterMatches(chain ChainSource, ro *rescanOptions,
 	}
 
 	return false, nil, nil
+}
+
+// isHashMiss reports whether err says the header store has no header with
+// the hash asked for. The flat file store reports that as ErrHashNotFound,
+// and the sql store as an ErrHeaderNotFound around sql.ErrNoRows.
+func isHashMiss(err error) bool {
+	var notFound *headerfs.ErrHeaderNotFound
+
+	return errors.Is(err, headerfs.ErrHashNotFound) ||
+		(errors.As(err, &notFound) && errors.Is(err, sql.ErrNoRows))
 }
 
 // newRescanChain adapts chain to the rescan actor's ChainSource.
