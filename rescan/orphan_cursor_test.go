@@ -339,9 +339,9 @@ func newShortReadChain(t *testing.T, numBlocks int) *shortReadChain {
 }
 
 // shortReadErr returns the error ChainTip gives when the flat file block
-// header store's file ends inside the tip's record, as a crash or a read
-// that races a rollback's truncation can leave it: an ErrHeaderNotFound
-// around io.EOF.
+// header store's file ends inside the tip's record, as a crash can leave it:
+// an ErrHeaderNotFound around io.EOF. A by-height read that races a
+// rollback's truncation fails with the same error.
 func shortReadErr(t *testing.T) error {
 	t.Helper()
 
@@ -390,9 +390,10 @@ func (c *shortReadChain) GetBlockHeaderByHeight(height uint32) (
 
 // TestRescanRetriesShortReadAfterReorg checks that a rescan recovers when the
 // connect of a reorg's replacement block, and then the catch-up step it falls
-// back to, both read the header store short, as they can while the rollback
-// is still in flight. ChainTip, which BestBlock reads, used to flatten that
-// error, so it ended the rescan.
+// back to, both read the header store short. The connect's by-height read
+// can race the rollback that way. The tip read failing too stands in for any
+// retried miss in the catch-up step; before ChainTip kept its read error,
+// that one ended the rescan.
 func TestRescanRetriesShortReadAfterReorg(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		chain := newShortReadChain(t, 3)
@@ -501,8 +502,8 @@ func TestRescanEndsOnLastingShortRead(t *testing.T) {
 
 		// A new block arrives whose header reads short from here on.
 		// Its connect falls back to Syncing, whose first step fails
-		// on it and is not a retry, so the rescan ends on the step
-		// after the last retry.
+		// on it. That step is not a retry, so it doesn't count, and
+		// the rescan ends on the retry after the last one allowed.
 		chain.mu.Lock()
 		next := reorgAbove(
 			t, chain.mockChainWithTxs, best.Height, best.Height+1,
@@ -516,7 +517,7 @@ func TestRescanEndsOnLastingShortRead(t *testing.T) {
 		)
 		synctest.Wait()
 
-		for i := 0; i < maxStoreRetries; i++ {
+		for i := 0; i <= maxStoreRetries; i++ {
 			state, err := actor.CurrentState(t.Context())
 			require.NoError(t, err)
 			require.False(t, state.IsTerminal(), "retry %d", i)
@@ -532,6 +533,70 @@ func TestRescanEndsOnLastingShortRead(t *testing.T) {
 		var storeError *HeaderStoreError
 		require.ErrorAs(t, actor.Err(), &storeError)
 		require.ErrorIs(t, actor.Err(), io.EOF)
-		require.Len(t, errs, maxStoreRetries+1)
+		require.Len(t, errs, maxStoreRetries+2)
+	})
+}
+
+// TestRescanStoreRetriesReset checks that a step that reads the header store
+// again ends a run of retried misses: two runs of maxStoreRetries retries,
+// with a block scanned between them, don't add up to the cap.
+func TestRescanStoreRetriesReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		chain := newShortReadChain(t, 3)
+		best, err := chain.BestBlock()
+		require.NoError(t, err)
+		start := *chain.blockHeaders[best.Hash]
+
+		connected := make(chan chainhash.Hash, 2)
+		actor := mustNewRescanActor(t, ActorConfig{
+			Chain:       chain,
+			StartStamp:  *best,
+			StartHeader: start,
+			Callbacks: Callbacks{
+				OnBlockConnected: func(hash *chainhash.Hash,
+					_ int32, _ time.Time) {
+
+					connected <- *hash
+				},
+			},
+		})
+		actor.Start()
+		defer func() {
+			actor.Stop()
+			actor.WaitForShutdown()
+		}()
+		synctest.Wait()
+
+		// Each new block reads short on its connect, on the step
+		// it falls back to, and on maxStoreRetries retries, then
+		// reads fine on the retry after that.
+		tip := best.Height
+		for run := 0; run < 2; run++ {
+			chain.mu.Lock()
+			next := reorgAbove(
+				t, chain.mockChainWithTxs, tip, tip+1,
+			)
+			nextHeader := *chain.blockHeaders[next]
+			chain.mu.Unlock()
+			tip++
+
+			chain.height.Store(uint32(tip))
+			chain.heightFailures.Store(maxStoreRetries + 2)
+			chain.ntfnChan <- blockntfns.NewBlockConnected(
+				nextHeader, uint32(tip),
+			)
+			synctest.Wait()
+
+			for i := 0; i <= maxStoreRetries; i++ {
+				time.Sleep(retryInterval)
+				synctest.Wait()
+			}
+
+			state, err := actor.CurrentState(t.Context())
+			require.NoError(t, err)
+			require.False(t, state.IsTerminal(), "run %d", run)
+			require.Len(t, connected, 1, "run %d", run)
+			require.Equal(t, next, <-connected)
+		}
 	})
 }

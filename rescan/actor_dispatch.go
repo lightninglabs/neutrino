@@ -36,7 +36,7 @@ func (a *RescanActor) Receive(_ context.Context,
 		} else {
 			a.continuationPending = false
 		}
-		return a.handleContinuation()
+		return a.handleContinuation(m.retry)
 
 	case *blockConnectedMsg:
 		// A request waits behind every notification queued ahead of
@@ -47,7 +47,7 @@ func (a *RescanActor) Receive(_ context.Context,
 		if a.requests.Load() > 0 {
 			_, current := a.machine.CurrentState().(*StateCurrent)
 			if current {
-				return a.handleContinuation()
+				return a.handleContinuation(false)
 			}
 		}
 
@@ -96,14 +96,17 @@ func (a *RescanActor) Receive(_ context.Context,
 // next, and it ends the batch early once a request is waiting, so that
 // request waits for one block at most. A failed step leaves the state
 // unchanged. It is reported through OnError and retried after
-// RetryInterval, unless Stop caused it by cancelling the step's fetch.
-func (a *RescanActor) handleContinuation() fn.Result[RescanActorResp] {
+// RetryInterval, unless Stop caused it by cancelling the step's fetch. retry
+// says whether the retry timer sent the turn.
+func (a *RescanActor) handleContinuation(
+	retry bool) fn.Result[RescanActorResp] {
+
 	for i := 0; i < a.cfg.BatchSize; i++ {
 		outbox, err := a.machine.ProcessEvent(
 			a.ctx, ProcessNextBlockEvent{},
 		)
 		if err != nil {
-			return a.stepFailed(err)
+			return a.stepFailed(err, retry && i == 0)
 		}
 		a.storeRetries = 0
 
@@ -123,8 +126,11 @@ func (a *RescanActor) handleContinuation() fn.Result[RescanActorResp] {
 
 // stepFailed reports a failed step and schedules its retry. A step that
 // failed because Stop cancelled its fetch is not an error the caller needs to
-// see: it reports nothing, and nothing retries it.
-func (a *RescanActor) stepFailed(err error) fn.Result[RescanActorResp] {
+// see: it reports nothing, and nothing retries it. retry says whether the
+// step was the first of a turn the retry timer sent.
+func (a *RescanActor) stepFailed(err error,
+	retry bool) fn.Result[RescanActorResp] {
+
 	if a.ctx.Err() != nil {
 		log.Debugf("RescanActor: step cancelled by stop: %v", err)
 		return fn.Err[RescanActorResp](ErrStopped)
@@ -134,7 +140,11 @@ func (a *RescanActor) stepFailed(err error) fn.Result[RescanActorResp] {
 	// ended the legacy loop. Fetch and filter failures are retried, and so
 	// is a missing header or a store timeout, but only maxStoreRetries
 	// times in a row: one that outlasts that, such as a header file cut
-	// short by a crash, won't clear on its own.
+	// short by a crash, won't clear on its own. Only steps the retry
+	// timer sent count, so the cap spans at least that many retry
+	// intervals. A deep reorg's disconnects each run a step at once, and
+	// a run of those losing a race with the rollback must not add up to
+	// the cap in a fraction of a second.
 	var (
 		storeErr  *HeaderStoreError
 		transient *transientStoreError
@@ -147,6 +157,10 @@ func (a *RescanActor) stepFailed(err error) fn.Result[RescanActorResp] {
 		return a.endWith(err)
 
 	case errors.As(err, &transient):
+		if !retry {
+			break
+		}
+
 		a.storeRetries++
 		if a.storeRetries > maxStoreRetries {
 			return a.endWith(&HeaderStoreError{Err: fmt.Errorf(

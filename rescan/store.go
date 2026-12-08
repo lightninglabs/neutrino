@@ -35,11 +35,11 @@ func (e *HeaderStoreError) Unwrap() error {
 	return e.Err
 }
 
-// maxStoreRetries is how many steps in a row may fail on a header store read
-// the actor retries before it ends the rescan with a HeaderStoreError. The
-// rollback a reorg race reads across has finished by the next step, so one
-// retry clears it. A miss that outlasts this many retry intervals will not
-// clear on its own.
+// maxStoreRetries is how many retries in a row, each sent by the retry
+// timer, may fail on a header store read before the actor ends the rescan
+// with a HeaderStoreError. The rollback a reorg race reads across has
+// finished by the next retry, so one clears it. A miss that outlasts this
+// many retry intervals will not clear on its own.
 const maxStoreRetries = 8
 
 // transientStoreError is a header store read failure the actor retries: a
