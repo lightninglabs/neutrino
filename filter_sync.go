@@ -1585,9 +1585,9 @@ func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 		if _, ok := seen[peer]; ok {
 			continue
 		}
-		if _, ok := answered[peer.addr]; ok {
-			continue
-		}
+
+		// A peer that answered this round is taken out of departed
+		// again by cfHeaderQuorum, and counts once, as an answer.
 		if departed[peer.addr].Before(until) {
 			departed[peer.addr] = until
 		}
