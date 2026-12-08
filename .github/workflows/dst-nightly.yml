@@ -39,6 +39,7 @@ jobs:
       matrix:
         target:
           - FuzzHeaderTransportDST
+          - FuzzCFHeaderPeerSwarmDST
     steps:
       - name: git checkout
         uses: actions/checkout@v4
@@ -99,6 +100,35 @@ jobs:
           echo "generator seed: $seed"
           go test . -run '^TestHeaderTransportDSTSwarm$' -timeout 40m \
             -dst.swarm="$SWARM" -dst.seed="$seed"
+
+  ########################
+  # filter peer swarm campaigns
+  ########################
+  cfh-swarm:
+    name: filter peer swarm seed ${{ matrix.seed }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Same scheme as the header swarm: a new generator seed each
+        # night, replayable from the run number in the log.
+        seed: [1, 2, 3, 4]
+    steps:
+      - name: git checkout
+        uses: actions/checkout@v4
+
+      - name: setup go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: '${{ env.GO_VERSION }}'
+
+      - name: swarm
+        run: |
+          seed=$(( ${{ github.run_number }} * 16 + ${{ matrix.seed }} ))
+          echo "generator seed: $seed"
+          go test . -run '^TestCFHeaderPeerSwarmDSTSwarm$' -timeout 40m \
+            -cfh.swarm="$SWARM" -cfh.seed="$seed"
 
   ########################
   # P model checking
