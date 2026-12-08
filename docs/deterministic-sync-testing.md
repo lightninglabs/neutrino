@@ -444,6 +444,349 @@ fail, with nothing in the harness specific to the bug. PR #415 lists the
 recall table for the current fixes. A harness change that stops finding a recorded bug
 is a regression in the harness.
 
+## Filter peer swarm DST
+
+The filter peer swarm DST runs filter header sync against a swarm of honest
+and byzantine filter peers. The header-sync and chain-store DSTs only serve
+honest filter peers, so this harness is the one that drives checkpoint
+conflict resolution, bad peer detection and the uncheckpointed cfheaders
+quorum. It lives in four files: `filter_peer_swarm_dst_test.go` (the runner
+and the chain fixture), `filter_peer_swarm_world_test.go` (the simulated
+peers), `filter_peer_swarm_oracle_test.go` (the invariants) and
+`filter_peer_swarm_campaign_test.go` (the entry points).
+
+```sh
+# Corpus and regression seeds, each run twice for determinism.
+go test . -run '^TestCFHeaderPeerSwarmDST$' -count=1
+
+# A reproducible campaign: -cfh.seed picks the generator, -cfh.swarm the
+# number of seeds, and -cfh.lag lets seeds turn on honest lag.
+go test . -run '^TestCFHeaderPeerSwarmDSTSwarm$' -cfh.swarm=20000 -cfh.seed=1
+
+# Replay one seed, with production logs at debug level.
+go test . -run '^TestCFHeaderPeerSwarmDSTReplay$' -cfh.replay=<hex> -cfh.log
+
+# Coverage-guided fuzzing over the same runner.
+go test . -run '^$' -fuzz '^FuzzCFHeaderPeerSwarmDST$' -fuzztime=10m
+```
+
+### What runs for real
+
+Each run is one `testing/synctest` bubble, started by `runCFHSwarm`. The
+runner goroutine, `cfhRun.loop`, takes the place of `filterSyncLoop`: it feeds
+events to a real `filtersync.Syncer` and performs each effect the Syncer
+returns through the production `cfHeaderSync.runFilterSyncEffect`, one effect
+at a time, with the oracle run after each one. The peers are simulated at the
+`Broadcaster` boundary: the real querysync work manager broadcasts to
+`cfhConn` values, which implement `querysyncwm.Peer`, and a scheduler
+goroutine delivers their replies in virtual time.
+
+```mermaid
+flowchart TB
+    subgraph BUBBLE["synctest bubble (runCFHSwarm)"]
+        direction TB
+        loop["cfhRun.loop and step<br/>filter sync goroutine"]
+        syncer["filtersync.Syncer<br/>Handle(event)"]
+        exec["cfHeaderSync.runFilterSyncEffect<br/>getUncheckpointedCFHeaders, getCheckpts,<br/>resolveConflict"]
+        wm["querysyncwm.NewWorkManager<br/>Broadcast, retries, timeouts"]
+        cs["chainstore actor<br/>commits, tipFeed"]
+        world["cfhWorld<br/>peers, plans, honest budgets"]
+        sched["cfhWorld scheduler goroutine<br/>cfhEvents heap"]
+        conns["cfhConn<br/>one per connection"]
+    end
+    fixture["cfhChain()<br/>blocks, BIP 158 filters,<br/>filter checkpoints"]
+    stores["memBlockHeaderStore,<br/>memFilterHeaderStore"]
+    oracle["check, checkCheckpoints,<br/>checkGoal"]
+
+    loop -- "event" --> syncer
+    syncer -- "effects" --> loop
+    loop -- "runFilterSyncEffect(effect)" --> exec
+    loop -- "extend: BlockCommit" --> cs
+    exec -- "Broadcast" --> wm
+    exec -- "CFHeaderPeers, BanPeer,<br/>DisconnectPeer, GetBlock" --> world
+    exec -- "submitCFHeaders" --> cs
+    wm -- "Peers: broadcastPeers" --> world
+    wm -- "QueueMessageWithEncoding" --> conns
+    conns -- "scheduleLocked(reply)" --> sched
+    sched -- "deliver to SubscribeRecvMsg" --> wm
+    cs -- "WriteHeaders" --> stores
+    fixture -- "replies, GetBlock" --> world
+    loop -- "after every effect" --> oracle
+    oracle -- "reads" --> stores
+```
+
+Every request a broadcast sends reaches `cfhConn.QueueMessageWithEncoding`,
+which builds the reply from the fixture and the peer's action for that
+broadcast, and schedules it on the event heap. The scheduler pops events in
+time order and hands each reply to the work manager's subscriptions, as a
+peer's read loop does. Bans and disconnects that production asks for go to
+`cfhWorld.banPeer` and `cfhWorld.disconnectPeer`, which cut the connection at
+once.
+
+| Component | Runs for real | Simulated by the harness |
+| --- | --- | --- |
+| `filtersync.Syncer` | Every state and transition, built by `filtersync.NewSyncer` with the SimNet block checkpoints and `RetryDelay` set to `retryTimeout` (3 s) | Nothing; `cfhRun.loop` plays `filterSyncLoop` |
+| `cfHeaderSync` | `runFilterSyncEffect`, `getUncheckpointedCFHeaders`, `getCheckpts`, `resolveConflict`, `resolveCFHeaderMismatches`, the quorum and the departed set | `headersSynced` always returns true; block header sync is outside the test |
+| Work manager | `querysyncwm.NewWorkManager` with its broadcast retries and timeouts | Its peer source: `cfhWorld.broadcastPeers` |
+| Block handler and chain store | `startBlockHandler` and the chainstore actor, which commit filter headers and publish `tipFeed` | New blocks: `cfhRun.extend` commits them as block header sync would |
+| Filters | BIP 158 filters built with `builder.BuildBasicFilter` over real blocks, and checked against those blocks by production | The blocks: `GetBlock` serves the fixture chain |
+| Peers | Wire messages from `wire` | Every peer: `cfhPeer` and its `cfhConn` connections |
+| Stores | The `headerfs` store contracts | `memBlockHeaderStore` and `memFilterHeaderStore`, with no faults |
+| Checkpointed fetch | The Syncer's decision to fetch against a checkpoint list | The fetch itself: `QueryDispatcher` is `mockDispatcher`, and the run ends at `FetchCheckpointed` |
+| Time | Every production timer and timeout | The clock: virtual time inside the bubble |
+
+The fixture, `cfhChain()`, is built once per process from the SimNet genesis
+block. It holds `cfhChainHeight` (2,400) blocks above genesis at ten-minute
+spacing, each with one coinbase that pays a distinct P2WPKH script, plus each
+block's filter, filter hash and filter header, and the filter header at every
+`wire.CFCheckptInterval` (1,000) as a checkpoint. A forged filter keeps the
+block's header and is built from a different coinbase, so production can tell
+it apart by checking it against the block. `cfhFilterMissing` leaves out the
+block's script, `cfhFilterSuperset` adds a second one, and `cfhFilterJunk` is a
+filter hash that no filter hashes to.
+
+### Seed format
+
+A seed is a byte string, decoded by `decodeCFHSeed`. The same seed always
+produces the same run, and the run's PCG generator is seeded from the
+SHA-256 of the seed.
+
+| Bytes | Meaning |
+| --- | --- |
+| 0 | Bit 0 selects the mode. Bits 4 and 5 give the honest peer count, `2 + bits % 3`, so 2 to 4. Bits 6 and 7 give the byzantine count, `bits % honest`, which is always below the honest count. The low nibble `0xf` is reserved for a later mode and decodes to the checkpoint mode. |
+| 1 | Fault mask, one bit per `cfhFault` class. A seed shorter than two bytes runs `cfhDefaultFaults`, every class but lag. |
+| 2 onward | Ops, truncated to `cfhMaxOps` (64). Each broadcast consumes one op per peer that is not banned. |
+
+| Mode | Filter tip at start | Block tip at start | Goal |
+| --- | --- | --- | --- |
+| `tip` (`cfhModeTip`) | 2,000 plus 0 to 30, above the last checkpoint | 1 to 8 blocks above the filter tip | The filter tip reaches the block tip, through uncheckpointed rounds only |
+| `checkpoint` (`cfhModeCheckpoint`) | 1,000 plus 0 to 40 | 2,001 plus 0 to 299 | The Syncer settles on checkpoints to fetch against, and they are the honest ones |
+
+| Bit | Class | What it lets the world do |
+| --- | --- | --- |
+| 0 | `cfhForge` | Byzantine peers forge cfheaders, filters and checkpoints |
+| 1 | `cfhSilent` | Byzantine peers stay connected and never answer; honest peers miss the filter query that follows cfheaders they answered |
+| 2 | `cfhDisconnect` | Peers disconnect without answering and come back later |
+| 3 | `cfhReconnect` | Peers disconnect and reconnect within the round on a new connection |
+| 4 | `cfhLate` | A peer that is down connects after production noted whom to ask, and answers |
+| 5 | `cfhSlow` | Peers answer late, after the work manager has retried |
+| 6 | `cfhExtend` | New blocks arrive once filter sync has caught up |
+| 7 | `cfhLag` | Honest peers lack the block they are asked about, and stay silent |
+
+### Operations
+
+`cfhWorld.decideLocked` turns one op into one peer's action for the next
+broadcast. The low three bits pick the action and `arg = op >> 3` (0 to 31)
+picks its timing and variant. An op whose class is off, or whose honest
+budget is spent, answers after `1 + arg * 53` ms.
+
+| `op & 7` | Peer connected | Action |
+| --- | --- | --- |
+| 0, 1, 6 | yes | `cfhAnswer`: answer every request, honestly or as the peer claimed before |
+| 2 | yes | `cfhForgeReply` for a byzantine peer when `cfhForge` is on |
+| 3 | yes | `cfhStaySilent` for a byzantine peer when `cfhSilent` is on. An honest peer takes `cfhSkipFilter` outside a quorum round when `cfhSilent` is on and budget remains; otherwise it takes `cfhStaySilent` when `cfhLag` is on and lag budget remains |
+| 4 | yes | `cfhLeave` when `cfhDisconnect` is on: drop after `1 + (arg % 8) * 700` ms |
+| 5 | yes | `cfhRejoin` when `cfhReconnect` is on: drop after `1 + arg * 150` ms and reconnect at once |
+| 7 | yes | Answer after `2100 + arg * 120` ms when `cfhSlow` is on, which is past `cfHeaderCollectTimeout` (2 s) |
+| 6 | no | `cfhJoinLate` when `cfhLate` is on |
+| any other | no | `cfhStayDown` |
+
+The world draws a plan, one action per peer, each time production asks who
+the peers are. `getUncheckpointedCFHeaders` and `getCheckpts` call
+`CFHeaderPeers` before and after their broadcast; the call before draws a
+quorum plan, and peers that join late connect right after it returns. Every
+other broadcast, such as the follow-up cfheaders and filter queries of
+conflict and mismatch resolution, draws its plan in `broadcastPeers`. When the
+Syncer waits for the block tip to move, `cfhWorld.extendOp` consumes one more
+op while ops remain and `cfhExtend` is on, and `cfhRun.extend` commits
+`1 + op % 3` blocks, up to `cfhChainHeight`.
+
+### Run phases
+
+```mermaid
+flowchart TB
+    seed["seed bytes"]
+    decode["decodeCFHSeed<br/>mode, peers, fault mask, ops"]
+    setup["newCFHRun<br/>stores, cfhWorld, newBlockManager"]
+    step["step(effect)<br/>runFilterSyncEffect, observe"]
+    check{"check()<br/>after every effect"}
+    heal["nextOpLocked sets healStart<br/>honest peers only answer"]
+    bound{"cfhMaxEffects, cfhHealEffects,<br/>cfhHealTime"}
+    goal{"checkGoal"}
+    result["result()<br/>compared across two runs"]
+    fail["FAIL: describe(seed)"]
+
+    seed --> decode --> setup --> step --> check
+    check -- "violated" --> fail
+    check -- "ok" --> bound
+    bound -- "exceeded" --> fail
+    bound -- "ops left" --> step
+    bound -- "last op consumed" --> heal --> step
+    step -- "WaitForTips idle, or<br/>FetchCheckpointed settles" --> goal
+    goal -- "ok" --> result
+    goal -- "not reached" --> fail
+```
+
+1. **Decode and set up.** `newCFHRun` writes the honest block and filter
+   headers up to the mode's starting tips, creates the world with every peer
+   connected and the honest and byzantine roles shuffled over the slots, and
+   builds the block manager with the world as its `Broadcaster` peer source,
+   `CFHeaderPeers`, `BanPeer`, `DisconnectPeer` and `GetBlock`.
+2. **Scripted phase.** `cfhRun.loop` hands the Syncer a `filtersync.Start`
+   event and performs each effect through `step`. Each broadcast consumes ops
+   from the seed. `observe` logs the effect and its event, and checks the
+   checkpoints any `ConflictResolved` event carries.
+3. **Heal.** When the last op is consumed, `nextOpLocked` records the heal
+   start. Ops then come from the run's generator, honest peers only answer
+   (the action bits are cleared), and byzantine peers keep doing whatever
+   their classes allow. A peer that is down stays down until its scheduled
+   return.
+4. **Goal.** A run ends when the Syncer waits for the block tip and no more
+   blocks will arrive, or, in checkpoint mode, when the Syncer emits
+   `FetchCheckpointed` with checkpoints above the filter tip. `checkGoal`
+   then requires the mode's goal.
+5. **Bounds.** A run fails after `cfhMaxEffects` (2,000) effects in all, or
+   after `cfhHealEffects` (150) effects or `cfhHealTime` (10 minutes of
+   virtual time) of heal without reaching the goal. If the Syncer returns no
+   effects before the goal, the run fails with "the Syncer stopped with work
+   left".
+6. **Compare.** `result` returns the failure, the world log, the ban log, the
+   filter tip, and a SHA-256 digest of every stored filter header.
+   `TestCFHeaderPeerSwarmDST` requires two runs of a seed to return equal
+   results.
+
+Determinism comes from three rules in the world. Every random choice is drawn
+when production asks for the peer list, which happens on the filter sync
+goroutine, so the order in which the work manager's per-peer goroutines run
+cannot change it. Every world event lands at its own sub-millisecond offset,
+`(slot + 1) * 1000 + sent * 37 % 997` ns, so no two events share an instant,
+and a redial after a drop gets the same offset so it never coincides with a
+production timer started at the drop. Production picks the peers to ban or
+disconnect in map order, so the world buffers those drops in `effectDrops`
+and applies the log line and the redial in slot order when the effect ends.
+
+### Fault injection points
+
+Every fault enters through a boundary production already has: the replies a
+`querysyncwm.Peer` delivers, the connections it reports, and the timing of
+both. No fault changes production state directly. A peer address is up on
+one `cfhConn` at a time, and each new connection gets a new id, which
+`CFHeaderPeers` reports alongside the address.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Up: newCFHWorld connectLocked
+    Up --> Up: cfhAnswer, cfhForgeReply,<br/>cfhStaySilent, cfhSkipFilter
+    Up --> Up: cfhRejoin<br/>dropLocked(down 0), new conn id
+    Up --> Down: cfhLeave after delay
+    Up --> Down: DisconnectPeer<br/>redial after ConnectionRetryInterval
+    Down --> Down: cfhStayDown
+    Down --> Up: scheduled return<br/>new conn id
+    Down --> Up: cfhJoinLate<br/>after CFHeaderPeers returns
+    Up --> Banned: BanPeer
+    Down --> Banned: BanPeer
+    Banned --> [*]
+```
+
+A ban is the only terminal state: a banned peer is skipped by every later
+plan and never reconnects. A scheduled return is dropped if a newer drop has
+superseded it, which `cfhPeer.returns` tracks.
+
+- **Honest peers.** They answer with the fixture's data. Disconnects,
+  reconnects and missed filter queries all draw on one budget of
+  `cfhHonestFaults` (4) per run. An honest peer that leaves stays down for
+  `1 + arg % cfhHonestDownSteps` times `ConnectionRetryInterval` (5 s), so at
+  most 20 s, which is inside `cfHeaderQuorumHold` (30 s). Lag draws on its own
+  budget of `cfhLagBudget` (4).
+- **Byzantine peers.** They have no budget. One that leaves stays down for
+  `2 + 3 * arg` seconds.
+- **Silence.** A silent peer stays connected and never answers, so the work
+  manager retries it until the broadcast times out. `cfhSkipFilter` is the
+  honest variant: the peer answers cfheaders but not the `getcfilters` that
+  mismatch resolution sends next, so production disconnects it without a
+  ban.
+- **Disconnect and reconnect.** `cfhLeave` drops the connection partway
+  through the broadcast. `cfhRejoin` drops it and connects again at once, so
+  the address is back before the round ends but on a new connection id.
+- **Late connect.** `cfhJoinLate` connects a peer that was down after
+  `CFHeaderPeers` noted whom to ask. It then answers, and a byzantine late
+  joiner forges when `cfhForge` is on.
+- **Forged cfheaders.** `forgeHeaders` either replaces `PrevFilterHeader`
+  (variant `% 4 == 3`) or replaces the filter hash at the last, the first, or
+  a variant-chosen height with the hash of a missing, superset or junk filter,
+  and records that claim. A later `getcfilters` from a forging peer serves a
+  filter that does not match its claim; from an answering one it serves the
+  filter that does.
+- **Forged checkpoints.** A forged `cfcheckpt` reply either has one extra
+  entry (variant `% 4 == 3`) or replaces one checkpoint with a forged hash.
+- **Lag.** With `cfhLag` on, an honest peer stays silent as if it lacked the
+  block. The default swarm and the fuzz target clear this bit unless
+  `-cfh.lag` is set (see the known gaps).
+
+### Invariants
+
+`cfhRun.check` runs three safety invariants after every effect. Each is its
+own method, so a failure names what broke.
+
+| Check | Asserts |
+| --- | --- |
+| `filterOnHonestChain` | The filter tip never goes back, and every filter header above the last checked height equals the fixture's honest filter header and is bound to the fixture's block at that height. Nothing in production rechecks an uncheckpointed filter header after it is written, so a forged one that reaches the store stays. |
+| `honestNeverBanned` | No honest peer is banned. Production may disconnect an honest peer for not answering, but a ban removes it for good. |
+| `publishedMatchesDurable` | Between effects, the filter tip `tipFeed` publishes is the durable filter tip, and names the fixture's block at that height. |
+| `checkpointsHonest` | Checked by `checkCheckpoints` on every `ConflictResolved` event and every `FetchCheckpointed` effect: the checkpoint list the Syncer settles on is no longer than the chain's, and each entry is the honest checkpoint. |
+| `goal` | Checked by `checkGoal` at the end: in tip mode the filter tip equals the block tip, and in checkpoint mode the Syncer settled on checkpoints. |
+| `bounded`, `liveness`, `syncer`, `stop` | The run reaches its goal within the effect and heal bounds, the Syncer does not stop with work left, and `blockManager.Stop` returns no error. |
+
+### Corpus, campaigns and the nightly run
+
+`TestCFHeaderPeerSwarmDST` runs `cfhCorpus`, 13 seeds drawn from the
+generator with `-cfh.seed=7`, and `cfhRegressionSeeds`, the 4 seeds that
+found a bug, each twice. `TestCFHeaderPeerSwarmDSTSwarm` derives each seed
+from a PCG generator seeded with `-cfh.seed` (default 1): 2 to 65 random
+bytes, with the lag bit cleared unless `-cfh.lag` is set. It runs
+`-cfh.swarm` seeds (default 64) and prints the failing seed with its run
+count. `TestCFHeaderPeerSwarmDSTReplay` runs the `-cfh.replay` hex seed
+twice, logs the world log, and with `-cfh.log` sets production logging to
+debug.
+
+`FuzzCFHeaderPeerSwarmDST` seeds the fuzzer with the corpus and regression
+seeds, clears the lag bit as the swarm does, and reruns one input in sixteen
+(keyed by the first byte of its SHA-256) to compare the two results. A failing
+input is written under `testdata/fuzz/FuzzCFHeaderPeerSwarmDST`.
+`TestCFHeaderPeerSwarmHonestLag` runs `cfhLagSeed` with the lag class on and
+requires a `filterOnHonestChain` failure, so the harness is shown to still
+find the residual the default swarm leaves out.
+
+The `dst-nightly` workflow runs `FuzzCFHeaderPeerSwarmDST` in its fuzz
+matrix for 20 minutes with a cached corpus, and its `cfh-swarm` job runs four
+campaigns of 200,000 seeds each under a 40-minute timeout, with generator
+seed `run_number * 16 + n` for `n` in 1 to 4, as the header swarm does.
+
+### Known gaps
+
+- **Honest lag is out of the default swarm.** If no honest peer has a block
+  when production asks for it, a byzantine reply can meet the quorum and be
+  written. The quorum does not close that case, so `cfhLag` stays off unless
+  `-cfh.lag` is set, and `TestCFHeaderPeerSwarmHonestLag` records it.
+- **A peer dropped but not counted as departed is not found blind.** With the
+  line in `banAndDisconnect` that adds an unresponsive peer to the departed
+  set removed, the generic swarm on generator seed 1 does not fail within
+  20,000 runs. `TestCFHeaderQuorumRemembersDeparted` covers that case.
+- **The silent checkpoint peer is found by the fuzz target only.** With
+  `resolveConflict` and `resolveCFHeaderMismatches` again removing the
+  checkpoint list of a peer that missed a follow-up query, the fuzz target
+  found a `checkpointsHonest` failure, kept as the last regression seed, but
+  the generic swarm on generator seed 1 does not fail within 20,000 runs.
+  `TestResolveConflictKeepsSilentPeersList` covers it.
+- **The checkpointed fetch is not driven.** It goes through the query
+  dispatcher, which is `mockDispatcher` here, so a checkpoint-mode run ends
+  once the Syncer settles on checkpoints.
+- **One chain, no reorgs.** The fixture has one chain, `GetBlock` always
+  serves it, and blocks only extend the tip. Block header sync is replaced
+  by `headersSynced` returning true.
+- **No store faults or RTT.** The in-memory stores never fail, and every
+  `cfhConn` reports `LastPingMicros` as 0.
+
 ## Other layers
 
 `TestHeaderSyncFSMProperties` in `headersync/fsm_prop_test.go` drives
