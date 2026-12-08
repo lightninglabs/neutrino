@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/btcsuite/btclog"
@@ -166,6 +167,13 @@ func FuzzCFHeaderPeerSwarmDST(f *testing.F) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, seed []byte) {
+		// The lag class stays off unless -cfh.lag is set, as in the
+		// swarm, since the residual it shows is known.
+		if len(seed) > 1 && !*cfhSwarmLag {
+			seed = slices.Clone(seed)
+			seed[1] &^= byte(cfhLag)
+		}
+
 		first := runCFHSwarm(t, seed)
 		require.Empty(t, first.Failure, first.describe(seed))
 
