@@ -1,0 +1,8 @@
+<Project>
+<ProjectName>NeutrinoFilterTipModels</ProjectName>
+<InputFiles>
+<PFile>src/filter_tip.p</PFile>
+<PFile>test/filter_tip_explore.p</PFile>
+</InputFiles>
+<OutputDir>PGenerated</OutputDir>
+</Project>

@@ -37,22 +37,49 @@ case "$P_VERSION" in
         ;;
 esac
 
-run_model() {
+# check_model runs one test case and prints the checker's output. Callers read
+# the checker's verdict from that output rather than its exit status, which
+# differs between P versions when a bug is found.
+check_model() {
     local name="$1"
     local project="$2"
     local dll="$3"
     local testcase="$4"
 
-    echo ""
-    echo "=== Checking ${name} ==="
+    echo "" >&2
+    echo "=== Checking ${name} ===" >&2
 
     rm -rf "${REPO_ROOT}/PGenerated"
-    p compile -pp "$project"
+    p compile -pp "$project" >&2
 
     timeout "$TIMEOUT" p check "${BUILD_DIR}/${dll}" \
         --testcase "$testcase" \
         --schedules "$SCHEDULES" \
-        --max-steps "$MAX_STEPS"
+        --max-steps "$MAX_STEPS" | tee /dev/stderr || true
+}
+
+# run_model fails unless the test case finds no bug.
+run_model() {
+    local out
+
+    out="$(check_model "$@")"
+    if ! grep -q "Found 0 bugs" <<<"$out"; then
+        echo "FAIL: $1 found a bug" >&2
+        exit 1
+    fi
+}
+
+# run_model_expect_bug fails unless the test case finds a bug. It's for the
+# configurations that run a rule we know is wrong, so the model is shown able
+# to tell the difference.
+run_model_expect_bug() {
+    local out
+
+    out="$(check_model "$@")"
+    if ! grep -q "Found 1 bug" <<<"$out"; then
+        echo "FAIL: $1 found no bug, expected one" >&2
+        exit 1
+    fi
 }
 
 run_model \
@@ -66,6 +93,18 @@ run_model \
     "${PROJECT_DIR}/neutrinoheadersync/infra.pproj" \
     "NeutrinoHeaderSyncModels.dll" \
     "tcHeaderSync"
+
+for testcase in tcFilterTipQuorum2v1 tcFilterTipQuorum3v2; do
+    run_model "filter tip ${testcase}" \
+        "${PROJECT_DIR}/neutrinofiltertip/infra.pproj" \
+        "NeutrinoFilterTipModels.dll" "$testcase"
+done
+
+for testcase in tcFilterTipAnyReply tcFilterTipNoHold tcFilterTipLag; do
+    run_model_expect_bug "filter tip ${testcase}" \
+        "${PROJECT_DIR}/neutrinofiltertip/infra.pproj" \
+        "NeutrinoFilterTipModels.dll" "$testcase"
+done
 
 run_model \
     "header sync exploration" \
