@@ -1592,7 +1592,9 @@ func TestBanAndDisconnect(t *testing.T) {
 }
 
 // TestResolveCFHeaderMixedResponders checks that a silent peer does not hide
-// a conflict between responsive peers at the same height.
+// a conflict between responsive peers at the same height. The silent peer is
+// disconnected and its headers dropped, but only the banned peer's checkpoints
+// are removed, since a missing answer doesn't show a list to be wrong.
 func TestResolveCFHeaderMixedResponders(t *testing.T) {
 	correctHash, err := builder.GetFilterHash(correctFilter)
 	require.NoError(t, err)
@@ -1662,6 +1664,7 @@ func TestResolveCFHeaderMixedResponders(t *testing.T) {
 	require.Equal(t, []string{"silent:1"}, disconnected)
 	require.Len(t, headers, 1)
 	require.Contains(t, headers, "good:1")
-	require.Len(t, checkpoints, 1)
+	require.Len(t, checkpoints, 2)
 	require.Contains(t, checkpoints, "good:1")
+	require.Contains(t, checkpoints, "silent:1")
 }
