@@ -6,6 +6,8 @@ package neutrino
 // broke.
 
 import (
+	"fmt"
+
 	"github.com/btcsuite/btcd/chainhash/v2"
 )
 
@@ -78,16 +80,25 @@ func (r *cfhRun) filterOnHonestChain() {
 // peer may be disconnected for not answering, but a ban takes it away for
 // good, which leaves the byzantine peers a larger share.
 func (r *cfhRun) honestNeverBanned() {
+	if who := r.bannedHonestPeer(); who != "" {
+		r.fail("honestNeverBanned", "honest peer %s banned", who)
+	}
+}
+
+// bannedHonestPeer describes an honest peer that was banned, or returns the
+// empty string. It doesn't call fail itself, since fail logs through the
+// world and takes its lock.
+func (r *cfhRun) bannedHonestPeer() string {
 	r.world.mu.Lock()
 	defer r.world.mu.Unlock()
 
 	for _, p := range r.world.peers {
 		if p.banned && p.honest {
-			r.fail("honestNeverBanned", "honest peer %d (%s) "+
-				"banned", p.slot, p.addr)
-			return
+			return fmt.Sprintf("%d (%s)", p.slot, p.addr)
 		}
 	}
+
+	return ""
 }
 
 // publishedMatchesDurable checks that, between effects, the filter tip the

@@ -89,6 +89,11 @@ var cfhRegressionSeeds = []string{
 	// block's round, which used to go to the byzantine peer left with a
 	// quorum of one and write its headers.
 	"427521bbc0529ed833",
+
+	// With a corrupted filter tip, one honest peer leaves mid-round, so
+	// the byzantine peer agreeing with the store ties the honest peer that
+	// answers. A tie must not ban the honest peer.
+	"c439d0a5f3683cbd7a2a51a59a40a3e36e8a46b09412c1a246ea380c",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.
