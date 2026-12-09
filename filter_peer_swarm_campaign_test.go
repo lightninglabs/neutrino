@@ -211,8 +211,8 @@ func FuzzCFHeaderPeerSwarmDST(f *testing.F) {
 // cfhLagSeed turns on honest lag. Both honest peers lack the new block, so
 // the byzantine peer is the only one that answers, and the quorum lets its
 // forged filter header through.
-const cfhLagSeed = "40e341bac77e14f1c48b8b027895090a1c02984162d560608c5d67109eb9f9" +
-	"24cbf7"
+const cfhLagSeed = "40e341bac77e14f1c48b8b027895090a1c029841" +
+	"62d560608c5d67109eb9f924cbf7"
 
 // TestCFHeaderPeerSwarmHonestLag shows that the swarm finds the residual the
 // quorum leaves open when its lag class is on: if no honest peer has a block

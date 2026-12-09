@@ -630,8 +630,8 @@ func (w *cfhWorld) planLocked(kind string) []*cfhPeer {
 			conn, down := p.conn, p.action.down
 			at := now.Add(p.action.delay + w.offset(p) + 500)
 			if p.action.kind == cfhServeLeave {
-				at = at.Add(time.Duration(1+p.action.variant%4) *
-					time.Second)
+				extra := 1 + p.action.variant%4
+				at = at.Add(time.Duration(extra) * time.Second)
 			}
 			w.scheduleLocked(at, func() {
 				w.mu.Lock()
