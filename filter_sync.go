@@ -60,6 +60,19 @@ type cfHeaderSync struct {
 	// quitCtx is cancelled on shutdown, so a pending chain store request
 	// returns at once.
 	quitCtx context.Context
+
+	// departed maps each peer that disconnected during an uncheckpointed
+	// cfheaders round to when it stops counting toward the quorum. It's
+	// cleared on a write and only touched by the filter sync goroutine.
+	departed map[string]time.Time
+
+	// lastRound holds the connections of the last round that counted
+	// peers for the quorum, the ones we asked and the ones up once it
+	// ended, and lastRoundAt when it ended. A write doesn't clear them, so
+	// a peer that left after the round that wrote still counts in the
+	// next. Only the filter sync goroutine touches them.
+	lastRound   []cfHeaderPeer
+	lastRoundAt time.Time
 }
 
 // filterSyncLoop runs regular filter header sync. It must be run as a
@@ -232,14 +245,27 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	log.Infof("Attempting to fetch set of un-checkpointed filters "+
 		"at height=%v, hash=%v", blockHeight, snapshot.BlockHash)
 
-	// Query all peers for the responses.
+	// Query all peers for the responses. We note who we asked first, so
+	// we know who disconnected during the round.
+	asked := c.cfg.cfHeaderPeers()
 	startHeight := filtHeight + 1
 	headers, numHeaders := c.getCFHeadersForAllPeersAt(
 		startHeight, fType, snapshot.StopHash, snapshot.StopHeight,
 	)
+	answered := make(map[string]struct{}, len(headers))
+	for peer := range headers {
+		answered[peer] = struct{}{}
+	}
+
+	// Work out how many agreeing replies we need now, while the set of
+	// peers still reflects the round. Nothing checks these headers after
+	// we write them, so we only write once a majority of the peers that
+	// can answer stand behind them. Otherwise whichever peer answered
+	// first would decide our filter tip on its own.
+	need := c.quorum(asked, c.cfg.cfHeaderPeers(), answered, time.Now())
 
 	// Ban any peer that responds with the wrong prev filter header, as
-	// long as some other peer shows that our tip is right.
+	// long as more peers agree with our tip than disagree.
 	wrong, err := checkPrevFilterHeaders(headers, filterTip, filtHeight)
 	if errors.Is(err, errStoreDisagreesWithPeers) {
 		// The Syncer retries this quietly, so say it once here where
@@ -267,6 +293,13 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 		return err
 	}
 
+	// Every reply left now agrees, and we need enough of them.
+	if len(headers) < need {
+		return fmt.Errorf("only %d peers agree on the cfheaders "+
+			"above height %d, need %d", len(headers), filtHeight,
+			need)
+	}
+
 	// Get the longest filter hash chain and write it to the store.
 	key, maxLen := "", 0
 	for peer, msg := range headers {
@@ -288,6 +321,10 @@ func (c *cfHeaderSync) getUncheckpointedCFHeaders(
 	_, _, err = c.submitCFHeaders(
 		[]*wire.MsgCFHeaders{pristineHeaders},
 	)
+	if err == nil {
+		clear(c.departed)
+	}
+
 	return err
 }
 
@@ -1061,30 +1098,37 @@ func storeMismatchErr(stored chainhash.Hash, height uint32,
 
 // checkPrevFilterHeaders decides what a set of cfheaders replies that start
 // right above our filter tip says about the peers. A reply whose
-// PrevFilterHeader isn't our tip only proves the peer wrong if some other peer
-// agrees with our tip. If none does, the evidence is against our store, not
-// against any peer, so we blame nobody: when two or more replies all agree
-// with each other, we return errStoreDisagreesWithPeers, as resolveConflict
-// does for checkpoints, and otherwise a plain error so the caller retries. A
-// single reply is not enough to tell the user to remove their store. It
-// returns the peers to ban, which is empty unless some peer agrees with our
-// tip.
+// PrevFilterHeader isn't our tip only proves the peer wrong if more peers
+// agree with our tip than disagree with it: the word of one peer is not enough
+// to ban several. If the peers that agree are not the majority, we blame
+// nobody and return an error so the caller retries. If none agree, the
+// evidence is against our store, not against any peer: when two or more
+// replies all agree with each other, we return errStoreDisagreesWithPeers, as
+// resolveConflict does for checkpoints, and otherwise a plain error. A single
+// reply is not enough to tell the user to remove their store. It returns the
+// peers to ban, which is empty unless the peers agreeing with our tip are the
+// majority.
 func checkPrevFilterHeaders(headers map[string]*wire.MsgCFHeaders,
 	filterTip chainhash.Hash, filterHeight uint32) ([]string, error) {
 
 	var (
-		wrong  []string
-		agreed bool
+		wrong    []string
+		agreeing int
 	)
 	for peer, msg := range headers {
 		if msg.PrevFilterHeader == filterTip {
-			agreed = true
+			agreeing++
 			continue
 		}
 		wrong = append(wrong, peer)
 	}
-	if agreed || len(wrong) == 0 {
+	if len(wrong) == 0 || agreeing > len(wrong) {
 		return wrong, nil
+	}
+	if agreeing > 0 {
+		return nil, fmt.Errorf("%d peers agree with filter tip %v at "+
+			"height %d and %d don't, not enough to blame either",
+			agreeing, filterTip, filterHeight, len(wrong))
 	}
 
 	if len(wrong) == 1 {
@@ -1172,6 +1216,13 @@ func (c *cfHeaderSync) banAndDisconnect(invalidPeers,
 			len(unresponsivePeers))
 	}
 	for _, peer := range unresponsivePeers {
+		// We drop the peer without proof it served anything wrong,
+		// so it still counts toward the uncheckpointed cfheaders
+		// quorum for a while, as if it had left during the round.
+		// Otherwise a round right after could count only the peers
+		// it disagreed with.
+		c.departedPeers()[peer] = time.Now().Add(cfHeaderQuorumHold)
+
 		err := c.cfg.DisconnectPeer(peer)
 		if err != nil {
 			log.Errorf("Unable to disconnect peer %v: %v", peer,
@@ -1384,6 +1435,7 @@ func (c *cfHeaderSync) getCFHeadersForAllPeersAt(height uint32,
 			},
 		},
 		querysyncwm.Timeout(cfHeaderCollectTimeout),
+		querysyncwm.NumRetries(cfHeaderCollectTries),
 	)
 	if err != nil {
 		log.Debugf("CF header broadcast ended early: %v", err)
@@ -1481,6 +1533,129 @@ func (c *cfHeaderSync) getCheckpts(lastHash *chainhash.Hash,
 	}
 
 	return checkpoints
+}
+
+// cfHeaderPeer is a connection a cfheaders broadcast goes to. A permanent peer
+// that reconnects keeps its address but gets a new id.
+type cfHeaderPeer struct {
+	addr string
+	id   int32
+}
+
+// quorum returns how many peers must agree on what a round fetched, as
+// cfHeaderQuorum does, and also counts the connections of the last round that
+// are gone now. A peer that answered one round and disconnected before the
+// next one started counts until cfHeaderQuorumHold after the last round ended,
+// as a peer that disconnected during a round does. Otherwise, once the other
+// peers leave between rounds, the next round would go to whoever is left on
+// its own. Every round that counts peers goes through here, so none can miss
+// the peers that left between rounds.
+func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
+	answered map[string]struct{}, now time.Time) int {
+
+	departed := c.departedPeers()
+	seen := make(map[cfHeaderPeer]struct{}, len(before)+len(after))
+	for _, peer := range before {
+		seen[peer] = struct{}{}
+	}
+	for _, peer := range after {
+		seen[peer] = struct{}{}
+	}
+
+	until := c.lastRoundAt.Add(cfHeaderQuorumHold)
+	for _, peer := range c.lastRound {
+		if _, ok := seen[peer]; ok {
+			continue
+		}
+
+		// A peer that answered this round is taken out of departed
+		// again by cfHeaderQuorum, and counts once, as an answer.
+		if departed[peer.addr].Before(until) {
+			departed[peer.addr] = until
+		}
+	}
+
+	need := cfHeaderQuorum(departed, before, after, answered, now)
+
+	c.lastRound = c.lastRound[:0]
+	for peer := range seen {
+		c.lastRound = append(c.lastRound, peer)
+	}
+	c.lastRoundAt = now
+
+	return need
+}
+
+// cfHeaderQuorum returns how many peers must agree on uncheckpointed filter
+// headers before we write them. before holds the connections we asked and
+// after the connections up once the round ended. departed carries the peers
+// that disconnected during recent rounds across rounds, and is updated here.
+//
+// The quorum is a majority of the peers that answered this round or
+// disconnected during this or a recent round. A peer that disconnected counts,
+// even if it reconnected before the round ended: some nodes disconnect a peer
+// that asks about a block they don't have yet, and that must not leave the
+// first peer to answer to decide on its own. It keeps counting in later rounds,
+// for the same stop block or the next, until it answers, is asked again and
+// stays connected, or cfHeaderQuorumHold passes, so a round can't accept from
+// whoever is left what the peers that left would have outvoted. A connection
+// still up that never answered doesn't count, as an honest peer with the block
+// answers one of our tries, so a silent peer either doesn't have the block yet
+// or won't serve it, and neither should hold sync back. A peer that answered
+// always counts, even if it connected after we noted who to ask.
+func cfHeaderQuorum(departed map[string]time.Time, before,
+	after []cfHeaderPeer, answered map[string]struct{},
+	now time.Time) int {
+
+	stillConnected := make(map[cfHeaderPeer]struct{}, len(after))
+	for _, peer := range after {
+		stillConnected[peer] = struct{}{}
+	}
+
+	for addr := range answered {
+		delete(departed, addr)
+	}
+	for _, peer := range before {
+		if _, ok := answered[peer.addr]; ok {
+			continue
+		}
+		if _, ok := stillConnected[peer]; ok {
+			delete(departed, peer.addr)
+			continue
+		}
+		departed[peer.addr] = now.Add(cfHeaderQuorumHold)
+	}
+
+	counted := len(answered)
+	for addr, until := range departed {
+		if !now.Before(until) {
+			delete(departed, addr)
+			continue
+		}
+		counted++
+	}
+
+	return counted/2 + 1
+}
+
+// departedPeers returns the peers that left during recent uncheckpointed
+// cfheaders rounds, creating the map on first use.
+func (c *cfHeaderSync) departedPeers() map[string]time.Time {
+	if c.departed == nil {
+		c.departed = make(map[string]time.Time)
+	}
+
+	return c.departed
+}
+
+// cfHeaderPeers returns the peers a Broadcast is about to go to, or nil if the
+// config can't tell.
+func (cfg *blockManagerCfg) cfHeaderPeers() []cfHeaderPeer {
+	if cfg.CFHeaderPeers == nil {
+		return nil
+	}
+
+	return cfg.CFHeaderPeers()
 }
 
 // servesOwnCheckpoints reports whether a cfheaders reply for the conflict at

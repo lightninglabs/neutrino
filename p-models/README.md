@@ -10,6 +10,9 @@ then let the implementation follow that contract.
   stealing.
 - `neutrinoheadersync/` models checkpoint-backed header range assignment,
   range stealing, out-of-order completion, and ordered commit.
+- `neutrinofiltertip/` models when uncheckpointed filter headers are written:
+  the peer quorum, the peers held across rounds, and mismatch resolution,
+  under honest churn and byzantine replies.
 - `scripts/` contains shared model check entrypoints.
 - `PGenerated/` and `PCheckerOutput/` are generated at repo root and ignored.
 
