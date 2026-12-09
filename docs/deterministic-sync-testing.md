@@ -746,8 +746,9 @@ own method, so a failure names what broke.
 ### Corpus, campaigns and the nightly run
 
 `TestCFHeaderPeerSwarmDST` runs `cfhCorpus`, 13 seeds drawn from the
-generator with `-cfh.seed=7`, and `cfhRegressionSeeds`, the 4 seeds that
-found a bug, each twice. `TestCFHeaderPeerSwarmDSTSwarm` derives each seed
+generator with `-cfh.seed=7`, and `cfhRegressionSeeds`, each twice. The 6
+regression seeds each found a bug or killed a mutant, and keep doing so
+whatever the generator draws. `TestCFHeaderPeerSwarmDSTSwarm` derives each seed
 from a PCG generator seeded with `-cfh.seed` (default 1): 2 to 65 random
 bytes, with the lag bit cleared unless `-cfh.lag` is set. It runs
 `-cfh.swarm` seeds (default 64) and prints the failing seed with its run
@@ -796,7 +797,10 @@ seed `run_number * 16 + n` for `n` in 1 to 4, as the header swarm does.
 - **A byzantine majority with a corrupted tip.** With two or more byzantine
   peers that agree with a corrupted tip and outnumber the honest replies of
   a round, `checkPrevFilterHeaders` bans the honest peers by design, so the
-  corrupted-tip mode allows one byzantine peer.
+  corrupted-tip mode allows one byzantine peer. A tie is still reached: when
+  one of two honest peers leaves mid-round, the byzantine peer agreeing with
+  the store ties the honest peer that answers, and a ban on a tie fails
+  `honestNeverBanned`.
 - **Wrong stop hash checkpoints.** A checkpoint reply for another stop hash
   gives a byzantine peer nothing a forged list for the right one doesn't,
   so the mutant of that check in `getCheckpts` survives.
