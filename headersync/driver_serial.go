@@ -9,6 +9,7 @@ package headersync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -62,6 +63,10 @@ func (d *Driver) handleFollowTip(event FollowTip) {
 type DisconnectTipPeer struct {
 	// PeerID is the address of the peer.
 	PeerID string
+
+	// OffChain is set when the peer's headers fork below a checkpoint we've
+	// synchronized past, so the peer is on a chain we'll never accept.
+	OffChain bool
 }
 
 func (DisconnectTipPeer) driverEffect() {}
@@ -193,6 +198,12 @@ var errIgnoreTipHeaders = errors.New("headers ignored")
 // know, or to a point that a checkpoint rules out.
 var errForkUnattached = errors.New("fork does not attach to the chain")
 
+// errForkBelowCheckpoint is the failure of a header that attaches to our chain
+// below a checkpoint we've already synchronized past. The peer is on a chain
+// the checkpoints rule out, so it can't serve anything on ours.
+var errForkBelowCheckpoint = fmt.Errorf("%w: forks below a checkpoint",
+	errForkUnattached)
+
 // handleTipHeaders decides what a headers message that follows the tip means.
 // Each step that can reject the message fails with an error, and the one place
 // that turns a failure into effects is tipFailureEffects.
@@ -254,6 +265,11 @@ func (d *Driver) tipFailureEffects(peerID string, err error) []DriverEffect {
 
 	case errors.Is(err, errIgnoreTipHeaders):
 		return nil
+
+	case errors.Is(err, errForkBelowCheckpoint):
+		return []DriverEffect{DisconnectTipPeer{
+			PeerID: peerID, OffChain: true,
+		}}
 
 	default:
 		return d.disconnectTipPeer(peerID)
@@ -465,7 +481,7 @@ func (d *Driver) locateFork(event TipHeaders,
 			"synchronized -- disconnecting peer "+
 			"%s", event.PeerID)
 
-		return unattached(errForkUnattached)
+		return unattached(errForkBelowCheckpoint)
 	}
 
 	return fn.Ok(fn.Some(&forkAttach{

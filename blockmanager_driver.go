@@ -229,6 +229,10 @@ func (b *blockManager) executeDriverEffect(peers *list.List,
 		removeSyncCandidate(peers, sp)
 
 	case headersync.DisconnectTipPeer:
+		if effect.OffChain {
+			b.cfSync.offChain.mark(effect.PeerID, time.Now())
+		}
+
 		sp := driverPeer(peers, known, effect.PeerID)
 		if sp == nil {
 			return false, nil

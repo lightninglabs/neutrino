@@ -596,3 +596,42 @@ func TestUncheckpointedQuorumCountsPeersGoneBetweenRounds(t *testing.T) {
 func joinedPeerAddr(i int) string {
 	return fmt.Sprintf("joined%d:8333", i)
 }
+
+// TestCFHeaderQuorumOffChainPeers checks that a peer disconnected for headers
+// that fork below a checkpoint doesn't count toward the quorum when it leaves
+// or reconnects mid-round, that a reply from it still counts, and that it
+// counts again once its mark expires.
+func TestCFHeaderQuorumOffChainPeers(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	onChain := cfHeaderPeer{addr: "h1:8333", id: 1}
+	forkA := cfHeaderPeer{addr: "h2:8333", id: 2}
+	forkB := cfHeaderPeer{addr: "h3:8333", id: 3}
+	before := []cfHeaderPeer{onChain, forkA, forkB}
+
+	// Both forked peers were disconnected during the round and came back
+	// on new connections, so without marks each counts as a departure.
+	after := []cfHeaderPeer{
+		onChain, {addr: forkA.addr, id: 12}, {addr: forkB.addr, id: 13},
+	}
+	answered := map[string]struct{}{onChain.addr: {}}
+
+	c := &cfHeaderSync{}
+	require.Equal(t, 2, c.quorum(before, after, answered, now))
+
+	// Once the block handler marks them, neither the departures that round
+	// recorded nor its connections carried into this one count.
+	c.offChain.mark(forkA.addr, now)
+	c.offChain.mark(forkB.addr, now)
+	require.Equal(t, 1, c.quorum(before, after, answered, now))
+
+	// A reply from a marked peer counts like any other.
+	both := map[string]struct{}{onChain.addr: {}, forkA.addr: {}}
+	require.Equal(t, 2, c.quorum(before, after, both, now))
+
+	// Once the marks expire, a forked peer that leaves counts again.
+	later := now.Add(cfHeaderQuorumHold)
+	gone := []cfHeaderPeer{onChain}
+	require.Equal(t, 2, c.quorum(before, gone, answered, later))
+}
