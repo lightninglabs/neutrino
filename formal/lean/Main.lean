@@ -49,8 +49,14 @@ def anc (br : Branch) (h : Nat) (trusted := false) (rejected := false) : Anchor 
 
 /-- scenarios are the stored chains and anchors the vectors cover: an honest
 tip with honest, bogus and stacked bogus anchors above it, an orphaned tip
-with a checkpoint below the fork and anchors above it, stale anchors left at
-or below the tip by a reorg, and rejected and trusted anchors. -/
+with a checkpoint below the fork and anchors above it, a tip a reorg moved
+to the honest chain, and rejected and trusted anchors.
+
+Every scenario is a state the shipped driver can reach.  A contradicted range
+stop rejects the anchors stacked on it too (rejectAnchorAndAbove), so a
+rejected anchor never sits below a live untrusted one.  A winning reorg
+rewinds to the fork first, which deletes the anchors above it and re-adds the
+fork as a trusted anchor, so no orphan anchor survives it. -/
 def scenarios : List Scenario :=
   let w : World := ⟨3, 5⟩
   let wLow : World := ⟨3, 2⟩
@@ -63,8 +69,9 @@ def scenarios : List Scenario :=
       [anc .honest 6, anc .bogus 8]⟩,
     ⟨"honest tip, stacked bogus anchors", wLow, ⟨.honest, 4⟩,
       [anc .bogus 6, anc .bogus 8]⟩,
-    ⟨"honest tip, stacked bogus anchors with a rejected one", wLow,
-      ⟨.honest, 4⟩, [anc .bogus 6 (rejected := true), anc .bogus 8]⟩,
+    ⟨"honest tip, stacked bogus anchors after a stop rejection", wLow,
+      ⟨.honest, 4⟩,
+      [anc .bogus 6 (rejected := true), anc .bogus 8 (rejected := true)]⟩,
     ⟨"honest tip, trusted bogus anchor", w, ⟨.honest, 4⟩,
       [anc .bogus 6 true]⟩,
     ⟨"orphaned tip, checkpoint below the fork", w, ⟨.orphan, 5⟩,
@@ -73,10 +80,10 @@ def scenarios : List Scenario :=
       [anc .honest 1 true, anc .orphan 7]⟩,
     ⟨"orphaned tip, bogus anchor above", wLow, ⟨.orphan, 4⟩,
       [anc .bogus 6]⟩,
-    ⟨"reorged tip, stale orphan anchors at and below it", w, ⟨.honest, 6⟩,
-      [anc .honest 1 true, anc .orphan 4 true, anc .orphan 5, anc .orphan 8]⟩,
-    ⟨"reorged tip, orphan anchor above it", w, ⟨.honest, 5⟩,
-      [anc .orphan 7]⟩ ]
+    ⟨"reorged tip, rewound to the fork", w, ⟨.honest, 6⟩,
+      [anc .honest 1 true, anc .honest 3 true]⟩,
+    ⟨"reorged tip, honest anchor above it", w, ⟨.honest, 5⟩,
+      [anc .honest 1 true, anc .honest 3 true, anc .honest 7]⟩ ]
 
 /-- starts are the request starts a scenario's requests can have: the stored
 tip and each live anchor above it. -/
