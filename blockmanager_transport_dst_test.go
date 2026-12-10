@@ -1430,6 +1430,10 @@ var dstRegressionSeeds = []string{
 	"aecab34c59bb103ea898c7c357d9aa5baff19fc3e6356ab43b37",
 	"95fa5afe7fd958e24d1739244c793b813bdb8e99335f",
 	"0e4ff9ec33eef329041c7327304be653c92991f37e6ef9",
+	// Rejecting an anchor that another peer contradicts dropped an honest
+	// peer's discovery request from it, and the late reply was read
+	// against the tip and disconnected the peer.
+	"b17723de27092b2886d3863096beea",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.
