@@ -213,8 +213,11 @@ func (d *dstHeaderTransport) SendGetHeaders(peer *ServerPeer,
 			break
 		}
 	}
+	// A peer that knows none of the locator hashes answers from genesis,
+	// as btcd and Bitcoin Core do. That is the reply a node gets when its
+	// whole locator sits on a branch the peer never saw.
 	if !ok {
-		return errors.New("unknown header request locator")
+		start = 0
 	}
 	end, stopKnown := min(d.best, start+d.cap), false
 	if *stop != zeroHash {

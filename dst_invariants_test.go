@@ -9,6 +9,7 @@ import (
 
 	"github.com/btcsuite/btclog"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino/banman"
 	"github.com/lightninglabs/neutrino/headersync"
@@ -47,6 +48,11 @@ type dstInvariants struct {
 	// reorg is set once the run switched to the reorg branch, which may
 	// replace durable headers above the fork point.
 	reorg bool
+
+	// orphaned is the chain the node followed before its peers moved to
+	// the reorg branch while it was stopped. Durable headers may still be
+	// on it until the node reorgs, since nothing told the store yet.
+	orphaned []*wire.BlockHeader
 
 	// skipLeases disables the lease check for fixed tests that tamper
 	// with session state directly.
@@ -129,7 +135,7 @@ func (v *dstInvariants) durableChain(event string) {
 	for h := from; h <= height; h++ {
 		header, err := d.store.FetchHeaderByHeight(h)
 		require.NoError(d.t, err)
-		if header.BlockHash() != honest[h].BlockHash() {
+		if !v.onChain(h, header.BlockHash()) {
 			v.fail(event, "durable header %d is off the honest "+
 				"chain", h)
 		}
@@ -152,6 +158,18 @@ func (v *dstInvariants) durableChain(event string) {
 	v.lastTip = height
 }
 
+// onChain reports whether hash is the header at height on the chain the peers
+// serve, or on the orphaned chain the node followed before they moved.
+func (v *dstInvariants) onChain(height uint32, hash chainhash.Hash) bool {
+	chain := v.d.transport.chain
+	if int(height) < len(chain) && chain[height].BlockHash() == hash {
+		return true
+	}
+
+	return int(height) < len(v.orphaned) &&
+		v.orphaned[height].BlockHash() == hash
+}
+
 // memoryMatchesDisk checks the visible tip and validation cache against the
 // store. Memory may trail disk only after an ambiguous write, and then only
 // while a commit retry is armed to reconcile it.
@@ -165,12 +183,11 @@ func (v *dstInvariants) memoryMatchesDisk(event string) {
 		v.fail(event, "validation cache %v disagrees with tip %d",
 			back, tips.BlockHeight)
 	}
-	honest := d.transport.chain
 	if tips.BlockHeight > v.lastTip {
 		v.fail(event, "visible tip %d ahead of durable tip %d",
 			tips.BlockHeight, v.lastTip)
 	}
-	if tips.BlockHash != honest[tips.BlockHeight].BlockHash() {
+	if !v.onChain(tips.BlockHeight, tips.BlockHash) {
 		v.fail(event, "visible tip hash off the honest chain")
 	}
 	// The next checkpoint is always above the visible tip, or a serial
