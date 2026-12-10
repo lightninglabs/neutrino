@@ -581,8 +581,12 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
 	return effects
 }
 
-// contradictedAnchor returns the lowest known anchor that headers, placed by
-// reply, hold a different header than at its height.
+// contradictedAnchor returns the lowest known anchor above the stored tip that
+// headers, placed by reply, hold a different header than at its height.
+// Heights at or below the tip are judged against the store, which
+// replyAgainstStore already did. Anchors there can be stale: a reorg that
+// replaces the tip leaves the orphaned commit boundaries in place, and a late
+// honest reply would otherwise read as contradicting them.
 func (d *Driver) contradictedAnchor(ctx context.Context,
 	headers []*wire.BlockHeader, reply storeRelation) (Anchor, bool) {
 
@@ -605,6 +609,9 @@ func (d *Driver) contradictedAnchor(ctx context.Context,
 		height++
 		if header == nil {
 			return Anchor{}, false
+		}
+		if height <= reply.tipHeight {
+			continue
 		}
 		anchor, ok := byHeight[height]
 		if ok && anchor.Hash != header.BlockHash() {
