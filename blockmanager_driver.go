@@ -364,15 +364,15 @@ func (b *blockManager) headerRequestLocator(
 	startHash := effect.StartHash
 	locator := blockchain.BlockLocator([]*chainhash.Hash{&startHash})
 
+	// The anchors are strictly between the tip and the start, so none of
+	// them repeats the start or a stored hash.
 	for _, hash := range effect.Locator {
-		if hash != startHash {
-			locator = append(locator, &hash)
-		}
+		locator = append(locator, &hash)
 	}
 
 	stored, err := b.cfg.BlockHeaders.LatestBlockLocator()
 	if err != nil {
-		log.Warnf("Unable to read block locator for discovery "+
+		log.Warnf("Unable to read block locator for header "+
 			"request: %v", err)
 
 		return locator

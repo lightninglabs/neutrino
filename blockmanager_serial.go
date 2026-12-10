@@ -177,22 +177,24 @@ func (b *blockManager) finishSerialHeaderFollowup(peers *list.List,
 			return
 		}
 
-		// The batch's last hash is a fine locator for its sender. The
-		// sync peer may not know that block, and peers answer an
-		// unknown locator from genesis: an all-known reply that
-		// leaves the deadline armed until the honest sync peer is
-		// quarantined. Give it our full locator instead.
+		// Start the locator at the batch's last hash, then name our
+		// stored chain. The peer asked may not know that block, the
+		// sync peer because it never sent it and the sender because it
+		// reorged it out since, and peers answer an unknown locator
+		// from genesis: an all-known reply that leaves the deadline
+		// armed until the honest sync peer is quarantined.
+		stored, err := b.cfg.BlockHeaders.LatestBlockLocator()
+		if err != nil {
+			log.Errorf("Unable to build block locator: %v", err)
+			return
+		}
 		locator := blockchain.BlockLocator([]*chainhash.Hash{finalHash})
-		if target != peer {
-			var err error
-			locator, err = b.cfg.BlockHeaders.LatestBlockLocator()
-			if err != nil {
-				log.Errorf("Unable to build block locator: %v",
-					err)
-				return
+		for _, hash := range stored {
+			if *hash != *finalHash {
+				locator = append(locator, hash)
 			}
 		}
-		err := b.requestHeaders(
+		err = b.requestHeaders(
 			target, locator, &nextHash, uint32(finalHeight),
 		)
 		if err != nil {
