@@ -182,7 +182,28 @@ func (b *blockManager) executeDriverEffect(peers *list.List,
 		locator := blockchain.BlockLocator(
 			[]*chainhash.Hash{&startHash},
 		)
-		err := b.sendHeaderRequest(sp, locator, &stopHash)
+
+		// A discovery request that starts at our durable tip carries
+		// the full locator of the chain. If the tip is not on the
+		// peer's chain, the peer then answers from the fork point,
+		// which the driver can follow. With the tip alone, the peer
+		// would answer from genesis, and once the chain is longer
+		// than one headers message that reply never reaches the fork.
+		// Range requests keep the single hash: their replies are only
+		// matched at the exact start.
+		var err error
+		if effect.Kind == headersync.RequestAnchor {
+			tip, _, tipErr := b.cfg.BlockHeaders.ChainTip()
+			if tipErr == nil && tip.BlockHash() == startHash {
+				full, locErr := b.cfg.BlockHeaders.
+					LatestBlockLocator()
+				if locErr == nil && len(full) > 0 {
+					locator = full
+				}
+			}
+		}
+
+		err = b.sendHeaderRequest(sp, locator, &stopHash)
 		if err != nil {
 			return false, []headersync.DriverEvent{
 				headersync.RequestFailed{
