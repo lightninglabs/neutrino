@@ -116,6 +116,13 @@ type activeWorker struct {
 	cooldown     time.Time
 	hardCooldown time.Time
 	quarantine   time.Time
+
+	// strictCooldown is the part of a hard cooldown that is never relaxed,
+	// not even for a job no other peer can take. It is set by failures
+	// that return at once, such as a notfound reply, which would
+	// otherwise be retried against the same peer as fast as it answers. A
+	// timeout paces itself, so it does not set it.
+	strictCooldown time.Time
 }
 
 // Config holds the configuration options for a new sync work manager.

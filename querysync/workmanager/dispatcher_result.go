@@ -103,6 +103,7 @@ func (d *dispatcher) handleJobSuccess(info *resultInfo) {
 	if info.worker != nil {
 		info.worker.quarantine = time.Time{}
 		info.worker.hardCooldown = time.Time{}
+		info.worker.strictCooldown = time.Time{}
 	}
 
 	d.cfg.Ranking.Reward(peerID)
@@ -258,6 +259,9 @@ func (d *dispatcher) coolDownPeer(info *resultInfo, quarantined bool,
 	worker.cooldown = cooldownUntil
 	if isHardCooldownErr(info.result.err) {
 		worker.hardCooldown = cooldownUntil
+	}
+	if info.result.err == ErrPeerNotFound {
+		worker.strictCooldown = cooldownUntil
 	}
 
 	if !quarantined && isHardCooldownErr(info.result.err) {

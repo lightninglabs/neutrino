@@ -93,6 +93,10 @@ type syncOpts struct {
 	// ready.
 	ignoreCooldown bool
 
+	// ignoreHardCooldown reports peers in hard cooldown as if they
+	// weren't, for a job no other peer can take.
+	ignoreHardCooldown bool
+
 	// ignoreQuarantine reports quarantined peers as if they weren't,
 	// for a job no other peer can take.
 	ignoreQuarantine bool
@@ -542,19 +546,25 @@ func (d *dispatcher) workerState(peerID string, worker *activeWorker,
 	case peerID == opts.ready:
 		return querysync.PeerReady, false
 
-	// A quarantined peer is only busy when it took a job as the last
-	// resort, so more work must not queue behind it while others can
-	// take it.
+	// A strict cooldown is never relaxed.
+	case worker.activeJob == nil && now.Before(worker.strictCooldown):
+		return querysync.PeerBlocked, true
+
+	// A quarantined or hard cooled down peer is only busy when it took a
+	// job as the last resort, so more work must not queue behind it while
+	// others can take it.
 	case worker.activeJob != nil:
 		quarantined := !opts.ignoreQuarantine &&
 			now.Before(worker.quarantine)
+		hardCooled := !opts.ignoreHardCooldown &&
+			now.Before(worker.hardCooldown)
 
-		return querysync.PeerBusy, quarantined
+		return querysync.PeerBusy, quarantined || hardCooled
 
 	case !opts.ignoreQuarantine && now.Before(worker.quarantine):
 		return querysync.PeerQuarantined, true
 
-	case now.Before(worker.hardCooldown):
+	case !opts.ignoreHardCooldown && now.Before(worker.hardCooldown):
 		return querysync.PeerBlocked, true
 
 	case !opts.ignoreCooldown && now.Before(worker.cooldown):
