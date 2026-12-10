@@ -1,11 +1,11 @@
-// fork_select.p - how header discovery reads a reply that does not origin
+// fork_select.p - how header discovery reads a reply that does not start
 // where it asked.
 //
-// Discovery asks peers for the headers after a origin block: the stored tip,
+// Discovery asks peers for the headers after a start block: the stored tip,
 // or an anchor above it that a discovery reply named. A peer answers from the
 // first block of the request's locator that is on its own chain. When it
-// doesn't have the origin, its reply begins somewhere else, and where it
-// begins is the only sign that our tip was orphaned or that the origin anchor
+// doesn't have the start, its reply begins somewhere else, and where it
+// begins is the only sign that our tip was orphaned or that the start anchor
 // is one no honest peer has. This file models the locator, the honest answer
 // to it, and the driver's reading of the reply, as pure functions, so the
 // explorer in test/fork_select_explore.p can drive them through orphaned
@@ -14,11 +14,12 @@
 // The functions mirror the Go code:
 //
 //   * BuildLocator is blockManager.headerRequestLocator plus
-//     Driver.anchorLocator: the origin, the known anchors below it, then the
+//     Driver.anchorLocator: the start, the known anchors between the tip and
+//     it, then the
 //     stored chain.
 //   * HonestReply is what btcd and Bitcoin Core send for a getheaders.
 //   * ReadReply is Driver.handleUnmatchedAnchor with replyAgainstStore and
-//     disputesStart.
+//     contradictedAnchor.
 //
 // A block is a branch and a height. Branch zero is the honest chain every
 // honest peer serves. A stored tip can sit on the orphaned branch, and a
@@ -37,8 +38,8 @@ type Block = (branch: int, height: int);
 
 // ForkRule selects the design a configuration runs.
 enum ForkRule {
-    // RuleMaster is faf5718: the locator holds only the origin, and a reply
-    // that does not origin there is dropped while the request is in flight.
+    // RuleMaster is faf5718: the locator holds only the start, and a reply
+    // that does not start there is dropped while the request is in flight.
     RuleMaster,
 
     // RuleFullLocatorDrop sends the stored chain's full locator but still
@@ -46,13 +47,18 @@ enum ForkRule {
     RuleFullLocatorDrop,
 
     // RuleNoAnchorLocator reads replies as the fix does, but the locator
-    // names only the origin and the stored chain, not the anchors between.
+    // names only the start and the stored chain, not the anchors between.
     RuleNoAnchorLocator,
 
-    // RuleNoDisputeCheck takes any reply that starts below the origin as
-    // proof the peer lacks the origin, without looking at the header it
-    // holds at the origin height. It was the first version of the fix.
+    // RuleNoDisputeCheck takes any reply that starts below the start as
+    // proof the peer lacks the start, without looking at the header it
+    // holds at the start height. It was the first version of the fix.
     RuleNoDisputeCheck,
+
+    // RuleStartOnlyDispute checks only the header at the start height, so
+    // a reply that reaches a bogus anchor below the start, but not the
+    // start, proves nothing. It was the second version of the fix.
+    RuleStartOnlyDispute,
 
     // RuleFixed is the shipped design.
     RuleFixed
@@ -60,15 +66,15 @@ enum ForkRule {
 
 // ReplyVerdict is the driver's reading of one reply.
 enum ReplyVerdict {
-    // VerdictMatch starts at the request's origin block.
+    // VerdictMatch starts at the request's start block.
     VerdictMatch,
 
     // VerdictFork leaves the stored chain at or below its tip, so the tip is
     // orphaned. The peer goes to the serial path.
     VerdictFork,
 
-    // VerdictDispute holds a different block at the origin height, so the
-    // origin anchor is rejected.
+    // VerdictDispute holds a different block than a known anchor at its
+    // height, so that anchor and every anchor above it are rejected.
     VerdictDispute,
 
     // VerdictDrop proves nothing. The request stays in flight and times
@@ -110,7 +116,7 @@ fun DiscoveryStart(view: NodeView): Block {
     return (branch = view.stored[best], height = best);
 }
 
-// BuildLocator returns the locator of a discovery request from origin.
+// BuildLocator returns the locator of a discovery request from start.
 fun BuildLocator(rule: ForkRule, view: NodeView, origin: Block): seq[Block] {
     var locator: seq[Block];
     var h: int;
@@ -172,48 +178,65 @@ fun knownHonest(view: NodeView, height: int): bool {
         view.anchors[height] == BranchHonest();
 }
 
-// ReadReply is the driver's reading of an honest reply to a discovery
-// request that started at origin. Under the two dropping rules any reply
-// that does not match is dropped.
+// Verdict is a reading and, for a dispute, the height of the lowest anchor the
+// reply contradicts.
+type Verdict = (verdict: ReplyVerdict, height: int);
+
+// ReadReply is the driver's reading of an honest reply to a request that
+// started at origin. Under the two dropping rules any reply that does not
+// match is dropped.
 fun ReadReply(rule: ForkRule, view: NodeView, origin: Block,
-    reply: Reply): ReplyVerdict {
+    reply: Reply): Verdict {
 
     var h: int;
     var last: int;
 
     if (reply.count == 0) {
-        return VerdictDrop;
+        return (verdict = VerdictDrop, height = 0);
     }
     if (reply.prev == origin.height && origin.branch == BranchHonest()) {
-        return VerdictMatch;
+        return (verdict = VerdictMatch, height = 0);
     }
     if (rule == RuleMaster || rule == RuleFullLocatorDrop) {
-        return VerdictDrop;
+        return (verdict = VerdictDrop, height = 0);
     }
 
     // replyAgainstStore: the reply must build on a block we hold.
     if (!knownHonest(view, reply.prev)) {
-        return VerdictDrop;
+        return (verdict = VerdictDrop, height = 0);
     }
     last = reply.prev + reply.count;
     h = reply.prev + 1;
     while (h <= last && h <= StoreTip(view)) {
         if (view.stored[h] != BranchHonest()) {
-            return VerdictFork;
+            return (verdict = VerdictFork, height = 0);
         }
         h = h + 1;
     }
-    if (reply.prev >= origin.height) {
-        return VerdictDrop;
-    }
     if (rule == RuleNoDisputeCheck) {
-        return VerdictDispute;
+        if (reply.prev < origin.height) {
+            return (verdict = VerdictDispute, height = origin.height);
+        }
+        return (verdict = VerdictDrop, height = 0);
+    }
+    if (rule == RuleStartOnlyDispute || rule == RuleNoAnchorLocator) {
+        if (reply.prev < origin.height && origin.height <= last &&
+            origin.branch != BranchHonest()) {
+
+            return (verdict = VerdictDispute, height = origin.height);
+        }
+        return (verdict = VerdictDrop, height = 0);
     }
 
-    // disputesStart: the reply holds the honest block at the origin height,
-    // which disputes a origin that is not honest.
-    if (origin.height <= last && origin.branch != BranchHonest()) {
-        return VerdictDispute;
+    // contradictedAnchor: the lowest known anchor the reply holds a
+    // different block at. The reply is honest, so that is any anchor in
+    // its span that is not honest.
+    h = reply.prev + 1;
+    while (h <= last) {
+        if (h in view.anchors && view.anchors[h] != BranchHonest()) {
+            return (verdict = VerdictDispute, height = h);
+        }
+        h = h + 1;
     }
-    return VerdictDrop;
+    return (verdict = VerdictDrop, height = 0);
 }

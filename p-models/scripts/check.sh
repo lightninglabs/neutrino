@@ -127,7 +127,7 @@ run_model "fork select tcForkFixed" \
     "NeutrinoForkSelectModels.dll" "tcForkFixed"
 
 for testcase in tcForkMasterOrphan tcForkFullLocatorOrphan tcForkMasterBogus \
-    tcForkNoAnchorLocator; do
+    tcForkNoAnchorLocator tcForkStartOnlyDispute; do
 
     run_model_expect_bug "stalled at stored tip" \
         "fork select ${testcase}" \

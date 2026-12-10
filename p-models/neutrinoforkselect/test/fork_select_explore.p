@@ -7,12 +7,12 @@
 //      request from DiscoveryStart, with the rule's locator.
 //   2. Each peer answers. An honest peer may first deliver a late reply,
 //      its answer to an earlier request, which the driver reads against the
-//      current one. A byzantine peer answers honestly, stays silent, or,
-//      once per schedule, names a bogus anchor after an honest origin.
+//      current one. A byzantine peer answers honestly, stays silent, or, up
+//      to ExplorePlants times, names a bogus anchor after the start.
 //   3. The driver reads each reply with ReadReply. A match names the next
 //      anchor. A fork sends the peer to the serial path, which reorgs onto
-//      the honest chain since it has more work. A dispute rejects the origin
-//      anchor. A request left without a match times out and quarantines its
+//      the honest chain since it has more work. A dispute rejects the
+//      contradicted anchor and the anchors above it. A request left without a match times out and quarantines its
 //      peer for ExploreQuarantine rounds.
 //   4. One range commits: the stored chain extends to the lowest anchor
 //      above it, if that anchor is honest, the stored tip is honest, and a
@@ -29,12 +29,16 @@
 //
 //   * tcForkFixed runs the shipped design with every fault on and must find
 //     nothing.
-//   * tcForkMasterOrphan and tcForkFullLocatorOrphan origin on an orphaned
+//   * tcForkMasterOrphan and tcForkFullLocatorOrphan start on an orphaned
 //     tip under the two dropping rules and must stall.
 //   * tcForkMasterBogus runs master against a planted anchor and must stall.
 //   * tcForkNoAnchorLocator runs the fix without anchors in the locator and
 //     must stall: an honest peer answers from the stored tip, short of a
 //     bogus anchor two spans up.
+//   * tcForkStartOnlyDispute runs the second version of the fix, which
+//     checks only the header at the start height, and must stall: a
+//     byzantine peer names two bogus anchors in a row, and honest replies
+//     reach the lower one but not the start.
 //   * tcForkNoDisputeCheck runs the first version of the fix with late
 //     replies and must reject an honest anchor.
 
@@ -54,6 +58,9 @@ fun ExploreOrphanTip(): int { return 4; }
 
 // ExploreQuarantine is how many rounds a timed out peer sits out.
 fun ExploreQuarantine(): int { return 2; }
+
+// ExplorePlants bounds the bogus anchors a byzantine peer names.
+fun ExplorePlants(): int { return 2; }
 
 // ExploreLag bounds the commits the checker may hold back.
 fun ExploreLag(): int { return 3; }
@@ -80,7 +87,7 @@ machine ForkExplorer {
     var cfg: ForkConfig;
     var view: NodeView;
     var peers: seq[ExplorePeer];
-    var planted: bool;
+    var plants: int;
     var lag: int;
     var lateLeft: int;
 
@@ -209,19 +216,19 @@ machine ForkExplorer {
         return Apply(origin, reply);
     }
 
-    // AnswerByzantine picks a byzantine peer's answer.
+    // AnswerByzantine picks a byzantine peer's answer. It can name a bogus
+    // anchor up to ExplorePlants times, from an honest start or from a
+    // bogus anchor it named before.
     fun AnswerByzantine(i: int, origin: Block, locator: seq[Block]): bool {
         var pick: int;
         var bogus: int;
 
         pick = choose(3);
         bogus = origin.height + ExploreCap();
-        if (pick == 0 && !planted && origin.branch == BranchHonest() &&
-            bogus < ExploreTip()) {
-
-            // A well formed reply from the origin whose last header is on
+        if (pick == 0 && plants < ExplorePlants() && bogus < ExploreTip()) {
+            // A well formed reply from the start whose last header is on
             // the bogus branch names a bogus anchor.
-            planted = true;
+            plants = plants + 1;
             view.anchors[bogus] = BranchBogus();
             return true;
         }
@@ -232,13 +239,15 @@ machine ForkExplorer {
             ExploreCap()));
     }
 
-    // Apply reads reply against the request from origin. It reports whether
+    // Apply reads reply against the request from start. It reports whether
     // the request ended.
     fun Apply(origin: Block, reply: Reply): bool {
+        var read: Verdict;
         var verdict: ReplyVerdict;
         var h: int;
 
-        verdict = ReadReply(cfg.rule, view, origin, reply);
+        read = ReadReply(cfg.rule, view, origin, reply);
+        verdict = read.verdict;
         if (verdict == VerdictMatch) {
             if (reply.prev + reply.count > origin.height) {
                 view.anchors[reply.prev + reply.count] = BranchHonest();
@@ -263,9 +272,21 @@ machine ForkExplorer {
             return true;
         }
         if (verdict == VerdictDispute) {
-            announce eAnchorRejected, (height = origin.height,
-                branch = origin.branch);
-            view.anchors -= (origin.height);
+            // rejectAnchorsFrom: the contradicted anchor and every anchor
+            // above it.
+            foreach (h in keys(view.anchors)) {
+                if (h >= read.height) {
+                    announce eAnchorRejected, (height = h,
+                        branch = view.anchors[h]);
+                }
+            }
+            h = read.height;
+            while (h <= ExploreTip()) {
+                if (h in view.anchors) {
+                    view.anchors -= (h);
+                }
+                h = h + 1;
+            }
             return true;
         }
         return false;
@@ -372,6 +393,15 @@ machine TestForkNoAnchorLocator {
     }
 }
 
+machine TestForkStartOnlyDispute {
+    start state Init {
+        entry {
+            new ForkExplorer((rule = RuleStartOnlyDispute, orphan = false,
+                byzantine = true, late = false));
+        }
+    }
+}
+
 machine TestForkNoDisputeCheck {
     start state Init {
         entry {
@@ -391,5 +421,7 @@ test tcForkMasterBogus [main=TestForkMasterBogus]:
     assert ForkSafety in { TestForkMasterBogus, ForkExplorer };
 test tcForkNoAnchorLocator [main=TestForkNoAnchorLocator]:
     assert ForkSafety in { TestForkNoAnchorLocator, ForkExplorer };
+test tcForkStartOnlyDispute [main=TestForkStartOnlyDispute]:
+    assert ForkSafety in { TestForkStartOnlyDispute, ForkExplorer };
 test tcForkNoDisputeCheck [main=TestForkNoDisputeCheck]:
     assert ForkSafety in { TestForkNoDisputeCheck, ForkExplorer };
