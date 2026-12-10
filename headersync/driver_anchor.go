@@ -203,7 +203,9 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		// flight, and sits there until that request answers or times
 		// out.
 		if d.commitPending || submitted {
-			spanEffects, _ := d.continueAnchorSpan(ctx, view, finished)
+			spanEffects, _ := d.continueAnchorSpan(
+				ctx, view, finished,
+			)
 			effects = append(effects, spanEffects...)
 
 			return effects, true
@@ -233,7 +235,9 @@ func (d *Driver) handleAnchorPipelined(ctx context.Context,
 	}
 
 	if d.commitPending {
-		spanEffects, _ := d.continueAnchorSpan(ctx, view, event.Finished)
+		spanEffects, _ := d.continueAnchorSpan(
+			ctx, view, event.Finished,
+		)
 		effects = append(effects, spanEffects...)
 
 		return effects
@@ -299,7 +303,8 @@ func (d *Driver) handleAnchorPlanned(ctx context.Context,
 
 // finishAnchorPlan keeps discovering the rest of the span, or starts over
 // when the anchor finished the span and nothing is in flight.
-func (d *Driver) finishAnchorPlan(ctx context.Context, view View, finished AnchorHeadersResult,
+func (d *Driver) finishAnchorPlan(ctx context.Context, view View,
+	finished AnchorHeadersResult,
 	planned int) []DriverEffect {
 
 	var effects []DriverEffect
@@ -340,7 +345,8 @@ func (d *Driver) continueAnchorSpan(ctx context.Context, view View,
 
 // waitForAnchor discovers the rest of the span from the start, leaving the
 // excluded peer out of the round.
-func (d *Driver) waitForAnchor(ctx context.Context, view View, request AnchorRequest,
+func (d *Driver) waitForAnchor(ctx context.Context, view View,
+	request AnchorRequest,
 	startHeight uint32, startHash Hash,
 	excludePeerID string) []DriverEffect {
 
@@ -357,7 +363,9 @@ func (d *Driver) waitForAnchor(ctx context.Context, view View, request AnchorReq
 		excluded = []string{excludePeerID}
 	}
 
-	discoverEffects, round := d.discoverFrom(ctx, span, view.Peers, excluded)
+	discoverEffects, round := d.discoverFrom(
+		ctx, span, view.Peers, excluded,
+	)
 	effects = append(effects, discoverEffects...)
 	effects = append(effects, then(anchorWaiting{
 		Round: round, Span: span, Excluded: excludePeerID,
@@ -463,7 +471,8 @@ func (d *Driver) conflictAnchor(ctx context.Context, view View, peerID string,
 // replanAnchor discovers the span of a rejected anchor reply again, leaving
 // the excluded peers out of the new round, and falls back to the regular sync
 // start when no other peer can answer.
-func (d *Driver) replanAnchor(ctx context.Context, view View, request AnchorRequest,
+func (d *Driver) replanAnchor(ctx context.Context, view View,
+	request AnchorRequest,
 	excluded []string) []DriverEffect {
 
 	var effects []DriverEffect
