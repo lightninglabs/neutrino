@@ -86,9 +86,14 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		return effects, true
 	}
 	if !ok {
-		// Keep unmatched replies out of the compatibility path while
-		// discovery waits for a different locator response.
-		return effects, d.session.AnchorActive(peerID)
+		request, active := d.session.ActiveAnchor(peerID)
+		if !active {
+			return effects, false
+		}
+
+		return d.handleUnmatchedAnchor(
+			ctx, peerID, request, headers,
+		), true
 	}
 
 	request := finished.Request
@@ -486,4 +491,148 @@ func (d *Driver) handleAnchorReplanned(event anchorReplanned) []DriverEffect {
 	effects = append(effects, StartSync{})
 
 	return effects
+}
+
+// handleUnmatchedAnchor handles a reply to a discovery request that does not
+// start at the request's start hash. Discovery requests carry our full block
+// locator after the start hash, so a peer that does not know the start hash
+// answers from the newest stored block it does know, and where that reply
+// lands says why:
+//
+//   - It leaves our stored chain at or below the tip. Our tip is not on the
+//     peer's chain, and no discovery reply from it can ever match. The peer
+//     goes to the serial path, whose full locator finds the fork point and
+//     which reorgs onto a branch with more work.
+//   - It stays on our stored chain, starts below the request's start, and
+//     carries a different header at the start height. The peer does not
+//     have the anchor the request starts from. A reply that carries the
+//     anchor, or ends below it, is most likely a late answer to an earlier
+//     request and proves nothing. As with
+//     any conflicting anchor, the untrusted anchor is rejected and neither
+//     side is punished, since nothing proves which one lied.
+//
+// Anything else, such as a late answer to an earlier request, is dropped and
+// the request stays tracked, so its timeout moves the work along.
+func (d *Driver) handleUnmatchedAnchor(ctx context.Context, peerID string,
+	request AnchorRequest,
+	headers []*wire.BlockHeader) []DriverEffect {
+
+	var effects []DriverEffect
+
+	reply := d.replyAgainstStore(headers)
+	switch {
+	case reply.forks:
+		d.session.FinishAnchor(peerID)
+
+		log.Infof("headersync anchor_fork peer=%s start_height=%d "+
+			"fork_height=%d tip_height=%d; syncing serially from "+
+			"the fork point", peerID, request.StartHeight,
+			reply.forkHeight, reply.tipHeight)
+
+		effects = append(effects, d.startSerialSync(BeginSync{
+			BestPeerID: peerID,
+			TipHeight:  reply.tipHeight,
+		})...)
+
+	case reply.connects && reply.prevHeight < request.StartHeight &&
+		disputesStart(headers, reply.prevHeight, request):
+
+		d.session.FinishAnchor(peerID)
+
+		log.Warnf("headersync anchor_unknown_start peer=%s "+
+			"start_height=%d start_hash=%s reply_from=%d",
+			peerID, request.StartHeight, request.StartHash,
+			reply.prevHeight)
+
+		// The span to discover again starts below the rejected
+		// anchor, so planning starts over rather than replanning
+		// this request. Requests still in flight from the same
+		// anchor land here too, and the last one to finish moves
+		// sync along.
+		d.rejectUntrustedAnchor(
+			ctx, "anchor_rejected_unknown_start",
+			request.StartHeight, request.StartHash,
+			d.cfg.RequestTimeout(),
+		)
+		if !d.session.HasActiveWork() {
+			effects = append(effects, then(Continue{}))
+		}
+	}
+
+	return effects
+}
+
+// storeRelation is where a headers reply lands against the stored chain.
+type storeRelation struct {
+	// connects is set when the first header's parent is stored.
+	connects bool
+
+	// prevHeight is the height of that parent.
+	prevHeight uint32
+
+	// forks is set when a header at or below the stored tip differs from
+	// the stored header at its height.
+	forks bool
+
+	// forkHeight is the height of the first such header.
+	forkHeight uint32
+
+	// tipHeight is the stored tip height.
+	tipHeight uint32
+}
+
+// replyAgainstStore places headers against the stored chain. A reply that
+// cannot be placed, because the store failed or its first header's parent is
+// unknown, connects to nothing and forks nothing.
+func (d *Driver) replyAgainstStore(headers []*wire.BlockHeader) storeRelation {
+	var rel storeRelation
+	if len(headers) == 0 || headers[0] == nil {
+		return rel
+	}
+
+	_, tipHeight, err := d.tip.StoreTip()
+	if err != nil {
+		return rel
+	}
+	_, prevHeight, err := d.tip.FetchHeader(&headers[0].PrevBlock)
+	if err != nil {
+		return rel
+	}
+	rel.connects = true
+	rel.prevHeight = prevHeight
+	rel.tipHeight = tipHeight
+
+	height := prevHeight
+	for _, header := range headers {
+		height++
+		if header == nil || height > tipHeight {
+			break
+		}
+
+		stored, err := d.tip.FetchHeaderByHeight(height)
+		if err != nil {
+			break
+		}
+		if stored.BlockHash() != header.BlockHash() {
+			rel.forks = true
+			rel.forkHeight = height
+
+			break
+		}
+	}
+
+	return rel
+}
+
+// disputesStart reports whether headers, whose first parent is at prevHeight,
+// carry a header at the request's start height that is not its start hash.
+func disputesStart(headers []*wire.BlockHeader, prevHeight uint32,
+	request AnchorRequest) bool {
+
+	index := int(request.StartHeight - prevHeight - 1)
+	if index < 0 || index >= len(headers) || headers[index] == nil {
+		return false
+	}
+
+	return headers[index].BlockHash() != request.StartHash
 }

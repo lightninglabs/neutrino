@@ -1347,6 +1347,19 @@ var dstRegressionSeeds = []string{
 	"195120c67404a29dc585cb8637de9b98c333e983a88d92704c",
 	"ded4487caf9a7882f5425aeef6378aab1779baf98a6629f1bde352",
 	"7453a47a3d22a22f18b5abbffa735e7e8c81bf47ada842d000dc95854477",
+	// A node whose stored tip was orphaned while it was stopped, and an
+	// unvalidated anchor no honest peer knows. Both stalled discovery
+	// once peers answered an unknown locator from genesis, as real ones
+	// do. The rest are honest anchors wrongly rejected on a late reply
+	// by an earlier version of that fix.
+	"a2405eaa4967d3d63b2c1f8f",
+	"fdd0c9720864fe8207034484dd6ecc47a749f0568601faaba7",
+	"c5d9f9aaa15a68c3839f", "3a5f6c3f8a599ac6cddd2c6b3f728eb0",
+	"a8369874e9cb4b382946d1031a4ecdad98aef92d69d831e789614565745b",
+	"b33dfa1f13589d746bc11da0229964490c921830bccf599f9e85",
+	"a8c943e4d6aa6ebf2144a151f8d195e642332e8483",
+	"5374bfd8d312081b844a3ce304b2508f098f39d61e955055",
+	"7c1eac6cfea552a9f288ce98f4deaeb0b6467c30e44590e77fba433d3b",
 	// A late discovery reply matched to a range from the same locator,
 	// and heal phases that lost peers mid-recovery.
 	"c549a8254d53ba71b6c1416f29523562a5",
@@ -1946,4 +1959,51 @@ func runAmbiguousCommit(t *testing.T, mode dstMode, store dstStoreMode) {
 		d.heal()
 		require.NoError(t, d.quiescent(), d.describe())
 	})
+}
+
+// TestHeaderTransportOrphanedTip checks that a node whose stored tip was
+// orphaned while it was offline reorgs onto the heavier chain after a
+// restart. The peers switch to the reorg branch while the block manager is
+// stopped, so the restart sees a stored tip they no longer serve, and the
+// node is behind them, which sends it through anchor discovery.
+func TestHeaderTransportOrphanedTip(t *testing.T) {
+	for _, mode := range []dstMode{
+		dstModeFrontier1, dstModeFrontier2,
+	} {
+		t.Run(mode.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				runOrphanedTip(t, mode)
+			})
+		})
+	}
+}
+
+func runOrphanedTip(t *testing.T, mode dstMode) {
+	d := newDSTRun(t, dstConfig{mode: mode})
+	d.heal()
+	require.NoError(t, d.quiescent(), d.describe())
+
+	// Stop, move every peer to the heavier branch that forks below our
+	// tip, and come back over the same stores.
+	require.NoError(t, d.bm.Stop())
+	synctest.Wait()
+	fixture := dstChains()
+	d.inv.orphaned = d.transport.chain
+	d.transport.chain = fixture.reorg
+	d.transport.best = uint32(len(fixture.reorg) - 1)
+	d.target = d.transport.best
+	d.inv.reorg = true
+	for _, peer := range d.current {
+		if peer != nil {
+			peer.UpdateLastBlockHeight(int32(d.transport.best))
+		}
+	}
+	d.restart()
+	d.heal()
+	require.NoError(t, d.quiescent(), d.describe())
+
+	tip, height, err := d.store.ChainTip()
+	require.NoError(t, err)
+	require.Equal(t, d.transport.best, height)
+	require.Equal(t, fixture.reorg[height].BlockHash(), tip.BlockHash())
 }

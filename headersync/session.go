@@ -302,6 +302,12 @@ func (s *Session) AnchorActive(peerID string) bool {
 	return ok
 }
 
+// ActiveAnchor returns the peer's in-flight anchor discovery request.
+func (s *Session) ActiveAnchor(peerID string) (AnchorRequest, bool) {
+	request, ok := s.anchorRequests[peerID]
+	return request, ok
+}
+
 // ActiveAnchorCount returns the number of active anchor-discovery requests.
 func (s *Session) ActiveAnchorCount() int {
 	return len(s.anchorRequests)

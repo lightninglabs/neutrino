@@ -177,11 +177,8 @@ func (b *blockManager) executeDriverEffect(peers *list.List,
 			return false, nil
 		}
 
-		startHash := effect.StartHash
 		stopHash := effect.StopHash
-		locator := blockchain.BlockLocator(
-			[]*chainhash.Hash{&startHash},
-		)
+		locator := b.headerRequestLocator(effect)
 		err := b.sendHeaderRequest(sp, locator, &stopHash)
 		if err != nil {
 			return false, []headersync.DriverEvent{
@@ -353,4 +350,35 @@ func (b *blockManager) armHeaderSyncRequestTimer(sp *ServerPeer,
 			anchor:      effect.Kind == headersync.RequestAnchor,
 		})
 	})
+}
+
+// headerRequestLocator returns the locator for a driver request. It starts at
+// the request's start hash. A discovery request also carries the store's full
+// locator after it, so a peer that does not know the start hash, because our
+// tip is not on its chain, answers from the fork point instead of from
+// genesis. That reply diverges from our stored chain, which is what tells the
+// driver to reorg through the serial path.
+func (b *blockManager) headerRequestLocator(
+	effect headersync.SendGetHeaders) blockchain.BlockLocator {
+
+	startHash := effect.StartHash
+	locator := blockchain.BlockLocator([]*chainhash.Hash{&startHash})
+	if effect.Kind != headersync.RequestAnchor {
+		return locator
+	}
+
+	stored, err := b.cfg.BlockHeaders.LatestBlockLocator()
+	if err != nil {
+		log.Warnf("Unable to read block locator for discovery "+
+			"request: %v", err)
+
+		return locator
+	}
+	for _, hash := range stored {
+		if *hash != startHash {
+			locator = append(locator, hash)
+		}
+	}
+
+	return locator
 }
