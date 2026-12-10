@@ -1360,6 +1360,11 @@ var dstRegressionSeeds = []string{
 	"a8c943e4d6aa6ebf2144a151f8d195e642332e8483",
 	"5374bfd8d312081b844a3ce304b2508f098f39d61e955055",
 	"7c1eac6cfea552a9f288ce98f4deaeb0b6467c30e44590e77fba433d3b",
+	// An unvalidated anchor no honest peer knows, two spans above the
+	// tip, and ranges leased from one. Peers answered from below the
+	// start, the reply was dropped, and each honest lessee timed out.
+	"627a90ca47b81c844965b35ba8b3e93a12b9dd4a", "57e3869a79cb901ba0c0",
+	"2569a4aa5a07db14680fee2bef3fdb1498f62e57436c5b61b7932cc925c00a3f",
 	// A late discovery reply matched to a range from the same locator,
 	// and heal phases that lost peers mid-recovery.
 	"c549a8254d53ba71b6c1416f29523562a5",

@@ -122,11 +122,10 @@ func (d *Driver) handleRangeReply(ctx context.Context, event rangeReply,
 	headers := event.headers
 	request, ok := d.session.FinishRangeHeaders(peerID, headers)
 	if !ok {
-		if d.session.RangeActive(peerID) {
-			log.Debugf("headersync unmatched_range_reply peer=%s",
-				peerID)
-
-			return effects, true
+		if request, active := d.session.ActiveRange(peerID); active {
+			return d.handleUnmatchedRange(
+				ctx, peerID, request, headers,
+			), true
 		}
 
 		return d.handleStaleRangeReply(peerID)
@@ -406,4 +405,82 @@ func (d *Driver) rejectUntrustedAnchor(ctx context.Context, tag string,
 		height, result.Ranges)
 
 	return true
+}
+
+// handleUnmatchedRange handles a reply to a range request that does not start
+// at the range's start hash. Range requests carry the same locator as
+// discovery requests, so a peer that does not have the start answers from an
+// older block it does have. When that reply leaves our stored chain, or
+// carries a different header at the start height, the peer cannot serve the
+// range. The lease is released and the range failed now, rather than when
+// the request times out and quarantines the peer. As with a contradicted stop
+// anchor, the peer is blocked for the cooldown rather than punished, and an
+// untrusted start anchor is rejected. A peer that disputes a trusted start is
+// rejected instead. Any other unmatched reply is dropped and the request
+// stays tracked.
+func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
+	request RangeRequest, headers []*wire.BlockHeader) []DriverEffect {
+
+	var effects []DriverEffect
+
+	assignment := request.Assignment
+	anchor := AnchorRequest{
+		StartHeight: assignment.StartHeight,
+		StartHash:   assignment.StartHash,
+	}
+	reply := d.replyAgainstStore(ctx, headers)
+	disputed := reply.connects && reply.prevHeight < anchor.StartHeight &&
+		disputesStart(headers, reply.prevHeight, anchor)
+	if !reply.forks && !disputed {
+		log.Debugf("headersync unmatched_range_reply peer=%s", peerID)
+
+		return effects
+	}
+
+	d.session.FinishRange(peerID)
+
+	log.Warnf("headersync range_start_unknown peer=%s range_id=%d "+
+		"start_height=%d start_hash=%s reply_from=%d fork=%v",
+		peerID, assignment.RangeID, assignment.StartHeight,
+		assignment.StartHash, reply.prevHeight, reply.forks)
+
+	rejected := !disputed
+	if disputed {
+		rejected = d.rejectUntrustedAnchor(
+			ctx, "anchor_rejected_unknown_range_start",
+			assignment.StartHeight, assignment.StartHash,
+			d.cfg.RequestTimeout(),
+		)
+	}
+	if rejected {
+		effects = append(effects, d.setPeerState(
+			ctx, peerID, PeerBlocked,
+		)...)
+	} else {
+		effects = append(effects, d.rejectRangePeer(
+			ctx, peerID, assignment.RangeID,
+		)...)
+	}
+
+	var err error
+	if peerActor, ok := d.runtime.Peer(peerID); ok {
+		_, err = peerActor.CompleteRange(
+			ctx, assignment.RangeID, assignment.LeaseEpoch,
+			false, time.Now(),
+		)
+	} else {
+		_, err = d.runtime.manager.CompleteRange(
+			ctx, peerID, assignment.RangeID, assignment.LeaseEpoch,
+			false, time.Now(),
+		)
+	}
+	if err != nil {
+		log.Warnf("headersync failed to fail range_id=%d peer=%s: %v",
+			assignment.RangeID, peerID, err)
+		effects = append(effects, ScheduleCommitRetry{})
+	}
+
+	effects = append(effects, then(Continue{}))
+
+	return effects
 }

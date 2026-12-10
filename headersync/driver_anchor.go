@@ -104,7 +104,7 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 				peerID, request.StartHeight, request.StopHeight,
 				finished.Reason)
 
-			effects = append(effects, d.waitForAnchor(
+			effects = append(effects, d.waitForAnchor(ctx,
 				view, request, request.StartHeight,
 				request.StartHash, "",
 			)...)
@@ -181,7 +181,7 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		// Discover the span above the boundary while the span below
 		// it commits, once the chain is past its checkpoints.
 		if finished.Confirmed && d.tip.NextCheckpoint() == nil {
-			pipeEffects, round := d.pipelineFrontier(
+			pipeEffects, round := d.pipelineFrontier(ctx,
 				view, finished.Response,
 			)
 			effects = append(effects, pipeEffects...)
@@ -203,7 +203,7 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		// flight, and sits there until that request answers or times
 		// out.
 		if d.commitPending || submitted {
-			spanEffects, _ := d.continueAnchorSpan(view, finished)
+			spanEffects, _ := d.continueAnchorSpan(ctx, view, finished)
 			effects = append(effects, spanEffects...)
 
 			return effects, true
@@ -233,7 +233,7 @@ func (d *Driver) handleAnchorPipelined(ctx context.Context,
 	}
 
 	if d.commitPending {
-		spanEffects, _ := d.continueAnchorSpan(view, event.Finished)
+		spanEffects, _ := d.continueAnchorSpan(ctx, view, event.Finished)
 		effects = append(effects, spanEffects...)
 
 		return effects
@@ -256,7 +256,7 @@ func (d *Driver) planAfterAnchor(ctx context.Context, view View, peerID string,
 
 	request := finished.Request
 	if !finished.Confirmed {
-		effects = append(effects, d.waitForAnchor(
+		effects = append(effects, d.waitForAnchor(ctx,
 			view, request, request.StartHeight, request.StartHash,
 			peerID,
 		)...)
@@ -276,7 +276,7 @@ func (d *Driver) planAfterAnchor(ctx context.Context, view View, peerID string,
 		return effects
 	}
 
-	effects = append(effects, d.finishAnchorPlan(
+	effects = append(effects, d.finishAnchorPlan(ctx,
 		view, finished, planned,
 	)...)
 
@@ -284,12 +284,13 @@ func (d *Driver) planAfterAnchor(ctx context.Context, view View, peerID string,
 }
 
 // handleAnchorPlanned carries on once the planned ranges are dispatched.
-func (d *Driver) handleAnchorPlanned(event anchorPlanned,
+func (d *Driver) handleAnchorPlanned(ctx context.Context,
+	event anchorPlanned,
 	view View) []DriverEffect {
 
 	var effects []DriverEffect
 
-	effects = append(effects, d.finishAnchorPlan(
+	effects = append(effects, d.finishAnchorPlan(ctx,
 		view, event.Finished, event.Planned,
 	)...)
 
@@ -298,12 +299,12 @@ func (d *Driver) handleAnchorPlanned(event anchorPlanned,
 
 // finishAnchorPlan keeps discovering the rest of the span, or starts over
 // when the anchor finished the span and nothing is in flight.
-func (d *Driver) finishAnchorPlan(view View, finished AnchorHeadersResult,
+func (d *Driver) finishAnchorPlan(ctx context.Context, view View, finished AnchorHeadersResult,
 	planned int) []DriverEffect {
 
 	var effects []DriverEffect
 
-	spanEffects, more := d.continueAnchorSpan(view, finished)
+	spanEffects, more := d.continueAnchorSpan(ctx, view, finished)
 	effects = append(effects, spanEffects...)
 	if more {
 		return effects
@@ -319,7 +320,7 @@ func (d *Driver) finishAnchorPlan(view View, finished AnchorHeadersResult,
 // continueAnchorSpan discovers the rest of the request's span when the reply
 // stopped short of it, from the boundary the reply named. It reports whether
 // there was anything left to discover.
-func (d *Driver) continueAnchorSpan(view View,
+func (d *Driver) continueAnchorSpan(ctx context.Context, view View,
 	finished AnchorHeadersResult) ([]DriverEffect, bool) {
 
 	var effects []DriverEffect
@@ -330,7 +331,7 @@ func (d *Driver) continueAnchorSpan(view View,
 		return effects, false
 	}
 
-	effects = append(effects, d.waitForAnchor(
+	effects = append(effects, d.waitForAnchor(ctx,
 		view, request, response.Height, response.Hash, "",
 	)...)
 
@@ -339,7 +340,7 @@ func (d *Driver) continueAnchorSpan(view View,
 
 // waitForAnchor discovers the rest of the span from the start, leaving the
 // excluded peer out of the round.
-func (d *Driver) waitForAnchor(view View, request AnchorRequest,
+func (d *Driver) waitForAnchor(ctx context.Context, view View, request AnchorRequest,
 	startHeight uint32, startHash Hash,
 	excludePeerID string) []DriverEffect {
 
@@ -356,7 +357,7 @@ func (d *Driver) waitForAnchor(view View, request AnchorRequest,
 		excluded = []string{excludePeerID}
 	}
 
-	discoverEffects, round := d.discoverFrom(span, view.Peers, excluded)
+	discoverEffects, round := d.discoverFrom(ctx, span, view.Peers, excluded)
 	effects = append(effects, discoverEffects...)
 	effects = append(effects, then(anchorWaiting{
 		Round: round, Span: span, Excluded: excludePeerID,
@@ -409,7 +410,7 @@ func (d *Driver) rejectAnchor(ctx context.Context, view View, peerID string,
 	effects = append(effects, DropCandidate{PeerID: peerID})
 
 	effects = append(effects, d.replanAnchor(
-		view, request, []string{peerID},
+		ctx, view, request, []string{peerID},
 	)...)
 
 	return effects
@@ -454,7 +455,7 @@ func (d *Driver) conflictAnchor(ctx context.Context, view View, peerID string,
 		return effects
 	}
 
-	effects = append(effects, d.replanAnchor(view, request, nil)...)
+	effects = append(effects, d.replanAnchor(ctx, view, request, nil)...)
 
 	return effects
 }
@@ -462,13 +463,13 @@ func (d *Driver) conflictAnchor(ctx context.Context, view View, peerID string,
 // replanAnchor discovers the span of a rejected anchor reply again, leaving
 // the excluded peers out of the new round, and falls back to the regular sync
 // start when no other peer can answer.
-func (d *Driver) replanAnchor(view View, request AnchorRequest,
+func (d *Driver) replanAnchor(ctx context.Context, view View, request AnchorRequest,
 	excluded []string) []DriverEffect {
 
 	var effects []DriverEffect
 
 	discoverEffects, round := d.discoverFrom(
-		request, view.Peers, excluded,
+		ctx, request, view.Peers, excluded,
 	)
 	effects = append(effects, discoverEffects...)
 	effects = append(effects, then(anchorReplanned{Round: round}))
@@ -519,7 +520,7 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, peerID string,
 
 	var effects []DriverEffect
 
-	reply := d.replyAgainstStore(headers)
+	reply := d.replyAgainstStore(ctx, headers)
 	switch {
 	case reply.forks:
 		d.session.FinishAnchor(peerID)
@@ -581,10 +582,13 @@ type storeRelation struct {
 	tipHeight uint32
 }
 
-// replyAgainstStore places headers against the stored chain. A reply that
-// cannot be placed, because the store failed or its first header's parent is
-// unknown, connects to nothing and forks nothing.
-func (d *Driver) replyAgainstStore(headers []*wire.BlockHeader) storeRelation {
+// replyAgainstStore places headers against the stored chain and the known
+// anchors above it. A reply that cannot be placed, because the store failed
+// or its first header's parent is unknown, connects to nothing and forks
+// nothing.
+func (d *Driver) replyAgainstStore(ctx context.Context,
+	headers []*wire.BlockHeader) storeRelation {
+
 	var rel storeRelation
 	if len(headers) == 0 || headers[0] == nil {
 		return rel
@@ -594,8 +598,8 @@ func (d *Driver) replyAgainstStore(headers []*wire.BlockHeader) storeRelation {
 	if err != nil {
 		return rel
 	}
-	_, prevHeight, err := d.tip.FetchHeader(&headers[0].PrevBlock)
-	if err != nil {
+	prevHeight, ok := d.knownHeight(ctx, headers[0].PrevBlock)
+	if !ok {
 		return rel
 	}
 	rel.connects = true
@@ -635,4 +639,24 @@ func disputesStart(headers []*wire.BlockHeader, prevHeight uint32,
 	}
 
 	return headers[index].BlockHash() != request.StartHash
+}
+
+// knownHeight returns the height of a stored header or of a known anchor that
+// has not been rejected.
+func (d *Driver) knownHeight(ctx context.Context, hash Hash) (uint32, bool) {
+	if _, height, err := d.tip.FetchHeader(&hash); err == nil {
+		return height, true
+	}
+
+	anchors, err := d.runtime.manager.Anchors(ctx)
+	if err != nil {
+		return 0, false
+	}
+	for _, anchor := range anchors {
+		if anchor.Hash == hash && !anchor.Rejected {
+			return anchor.Height, true
+		}
+	}
+
+	return 0, false
 }

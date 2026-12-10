@@ -188,7 +188,13 @@ func (s *Session) TimeoutRange(peerID string, requestID uint64,
 	return request, true
 }
 
-// RangeActive returns true when a peer already has an in-flight range request.
+// ActiveRange returns the peer's in-flight range request.
+func (s *Session) ActiveRange(peerID string) (RangeRequest, bool) {
+	request, ok := s.rangeRequests[peerID]
+	return request, ok
+}
+
+// RangeActive reports whether the peer has an in-flight range request.
 func (s *Session) RangeActive(peerID string) bool {
 	_, ok := s.rangeRequests[peerID]
 	return ok

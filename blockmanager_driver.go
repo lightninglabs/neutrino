@@ -353,18 +353,21 @@ func (b *blockManager) armHeaderSyncRequestTimer(sp *ServerPeer,
 }
 
 // headerRequestLocator returns the locator for a driver request. It starts at
-// the request's start hash. A discovery request also carries the store's full
-// locator after it, so a peer that does not know the start hash, because our
-// tip is not on its chain, answers from the fork point instead of from
-// genesis. That reply diverges from our stored chain, which is what tells the
-// driver to reorg through the serial path.
+// the request's start hash, then names the known anchors below the start and
+// the store's full locator, so a peer that does not know
+// the start hash answers from the newest of them it does know instead of from
+// genesis. Where that reply lands tells the driver whether our tip is
+// orphaned or the start anchor is one the peer does not have.
 func (b *blockManager) headerRequestLocator(
 	effect headersync.SendGetHeaders) blockchain.BlockLocator {
 
 	startHash := effect.StartHash
 	locator := blockchain.BlockLocator([]*chainhash.Hash{&startHash})
-	if effect.Kind != headersync.RequestAnchor {
-		return locator
+
+	for _, hash := range effect.Locator {
+		if hash != startHash {
+			locator = append(locator, &hash)
+		}
 	}
 
 	stored, err := b.cfg.BlockHeaders.LatestBlockLocator()

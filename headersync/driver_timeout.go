@@ -78,7 +78,7 @@ func (d *Driver) handleRequestTimedOut(ctx context.Context,
 		// effects run, so the round that replaces its request leaves
 		// it out the same way.
 		discoverEffects, round := d.discoverFrom(
-			request, view.Peers, []string{peerID},
+			ctx, request, view.Peers, []string{peerID},
 		)
 		effects = append(effects, discoverEffects...)
 		effects = append(effects, then(

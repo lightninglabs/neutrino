@@ -159,7 +159,12 @@ func requireAnchorSpanContinued(t *testing.T, request AnchorRequest,
 	sent := anchorRequestsSent(effects)
 	for _, peerID := range []string{"replier", "idle"} {
 		rest.PeerID = peerID
-		require.Equal(t, rest, sent[peerID],
+
+		// The locator names whatever anchors are known below the
+		// start, which the DST checks end to end.
+		got := sent[peerID]
+		got.Locator = nil
+		require.Equal(t, rest, got,
 			"the rest of the span was not asked of peer %s",
 			peerID)
 	}
