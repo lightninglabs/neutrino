@@ -540,6 +540,9 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
 			reply.forkHeight, reply.tipHeight)
 
 		effects = append(effects, d.followFork(peerID, headers)...)
+		if !d.session.HasActiveWork() {
+			effects = append(effects, then(Continue{}))
+		}
 
 		return effects
 	}
@@ -582,7 +585,9 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
 // a fork to judge. The serial path checks the branch and its checkpoints, and
 // the chain store switches to it only if it has more work. Requests to other
 // peers stay in flight, and the sender becomes the sync peer only if its
-// branch wins, in handleReorgCommitted.
+// branch wins, in handleReorgCommitted. The caller still moves sync along,
+// since a fork that loses leaves nothing in flight. If the fork wins, the
+// work planned from the replaced tip is dropped when the reorg commits.
 func (d *Driver) followFork(peerID string,
 	headers []*wire.BlockHeader) []DriverEffect {
 

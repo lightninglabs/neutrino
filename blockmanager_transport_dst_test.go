@@ -1434,6 +1434,9 @@ var dstRegressionSeeds = []string{
 	// peer's discovery request from it, and the late reply was read
 	// against the tip and disconnected the peer.
 	"b17723de27092b2886d3863096beea",
+	// A range reply that forked below a checkpoint was judged on the
+	// serial path and lost, and nothing moved sync along afterwards.
+	"bfdb8fdefa88449e5975b1f4b9f715b9db",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.

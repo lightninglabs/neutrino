@@ -467,6 +467,7 @@ func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
 	switch {
 	case reply.forks:
 		effects = append(effects, d.followFork(peerID, headers)...)
+		effects = append(effects, then(Continue{}))
 
 		return effects
 
