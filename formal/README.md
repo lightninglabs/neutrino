@@ -31,7 +31,8 @@ peer can name anchors on a bogus branch. Each model mirrors these Go functions:
 | `Contradicted`, `contradicted` | `Driver.contradictedAnchor` |
 | `Verdict`, `readReply` | `Driver.handleUnmatchedAnchor`, `Driver.handleUnmatchedRange` |
 | `RejectFrom` | `Driver.rejectAnchorsFrom`, `Session.discardInvalidated` |
-| `ChainStore` reorg step | `Driver.handleReorgCommitted`, `Session.DropAnchorsFrom` |
+| `StopRejects` | `Driver.rejectAnchorAndAbove` |
+| `ChainStore` reorg step | `Driver.handleReorgCommitted`, `Driver.rewindTo`, `HeaderSyncFSM.rewindCommittedTip`, `Session.DropRequestsAbove` |
 
 Real peers answer `getheaders` from the first locator hash on their active
 chain, or from genesis, with at most `Cap` headers. Production's cap is 2,000;
@@ -54,7 +55,10 @@ the models use 2.
 - `Timer`: times out a request whose answer is no longer on the wire, which
   for an honest peer means its answer was read and dropped.
 - `ChainStore`: commits staged ranges up to the lowest honest anchor, and
-  judges fork replies by work, reorging when the branch has more.
+  judges fork replies by work, reorging when the branch has more. A reorg
+  first rewinds to the fork point, deleting every anchor above it and marking
+  every discovery and range request that starts above it stale, then advances
+  to the new tip.
 
 Properties:
 
@@ -77,7 +81,10 @@ committed translation is stale, and runs TLC on each config:
 | `Fixed` | shipped, honest or orphaned tip, checkpoint below the fork, two stacked bogus plants | no violation |
 | `FixedLive` | the same, liveness | no violation |
 | `FixedLate` | shipped, two honest peers, late replies from commits and reorgs | no violation |
-| `FixedRanges` | shipped, range leases from any boundary as well as discovery | no violation |
+| `FixedStacked` | shipped, range leases from any boundary as well as discovery, two stacked bogus plants | no violation |
+| `FixedStackedLive` | the same, liveness | no violation |
+| `FixedOrphanExtension` | shipped, a peer extends the orphaned tip, with liveness | no violation |
+| `FixedOrphanAnchor` | shipped, an orphan-branch anchor above the stored tip, with liveness | no violation |
 | `Master` | faf5718, orphaned tip | stalls (liveness) |
 | `FullLocatorDrop` | full locator, unmatched replies dropped | stalls (liveness) |
 | `MasterBogus` | faf5718, bogus anchor | stalls (liveness) |
@@ -86,48 +93,50 @@ committed translation is stale, and runs TLC on each config:
 | `NoDisputeCheck` | any reply from below the start counts against it | rejects an honest anchor |
 | `AllAnchorLocator` | names anchors at or below the tip (checkpoints) | stalls (liveness) |
 | `NoStaleOnReject` | before 45a8843: rejection drops requests without a stale mark | punishes an honest peer |
-| `FindingOrphanExtension` | shipped; a peer extends the orphaned tip | punishes an honest peer |
-| `FindingOrphanAnchor` | shipped; an orphan-branch anchor above the stored tip | punishes an honest peer |
+| `NoStopCascade` | before e12833f: a contradicted range stop rejects that anchor alone (`FixedStacked`'s setting) | punishes an honest peer |
+| `NoReorgRewind` | before a3a11a3: a reorg keeps the anchors above the new tip (`FixedOrphanExtension`'s setting) | punishes an honest peer |
+| `NoReorgRewindAnchor` | before a3a11a3 (`FixedOrphanAnchor`'s setting) | punishes an honest peer |
 | `FindingStaleSlot` | shipped; two late replies to dropped requests | punishes an honest peer |
 | `FindingLongOrphan` | shipped; orphaned branch at least `Cap` long | stalls (liveness) |
-| `FindingStopReject` | shipped; ranges with two stacked bogus anchors | punishes an honest peer |
-| `StopRejectsFrom` | the same, with finding 4's fix | no violation |
 
 The first six broken designs are the P model's test cases, and fail the same
 way. `AllAnchorLocator` and `NoStaleOnReject` cover two more claims of the PR.
-`StopRejectsFrom` is a candidate fix for finding 4.
-The `Finding` configs are places where the shipped Go code and the model's
-properties disagree; see the findings below. The `Fixed` configs scope them
-out with `ByzOnOrphan = FALSE`, no `OrphanAnchors`, `DispatchWhileStale =
-FALSE`, an orphaned branch shorter than `Cap`, and, in `FixedRanges`, one
-bogus anchor rather than two stacked.
+`NoStopCascade`, `NoReorgRewind` and `NoReorgRewindAnchor` are the code before
+the fixes for findings 4 and 1, and each pairs with a `Fixed` config in the
+same setting that passes. The two `Finding` configs are open findings where
+the shipped Go code and the model's properties disagree; see the findings
+below. The `Fixed` configs scope them out with `DispatchWhileStale = FALSE`
+and an orphaned branch shorter than `Cap`.
 
 A run on an 8-core laptop, with TLC 2.19 (the counts for a violation are the
 states found when TLC stopped, and vary with the worker count):
 
 ```
-ok    Fixed                         51655 states     8s  no violation
-ok    FixedLive                     51655 states   290s  no violation
-ok    FixedLate                      1207 states    32s  no violation
-ok    FixedRanges                  182823 states   869s  no violation
+ok    Fixed                         39101 states     3s  no violation
+ok    FixedLive                     39101 states   179s  no violation
+ok    FixedLate                       766 states    11s  no violation
+ok    FixedStacked                 251875 states     5s  no violation
+ok    FixedStackedLive             251875 states  1154s  no violation
+ok    FixedOrphanExtension          15908 states    78s  no violation
+ok    FixedOrphanAnchor               516 states    15s  no violation
 ok    Master                            8 states     3s  found: Temporal properties were violated
-ok    FullLocatorDrop                   8 states     4s  found: Temporal properties were violated
-ok    MasterBogus                    3212 states     7s  found: Temporal properties were violated
-ok    NoAnchorLocator               13977 states    69s  found: Temporal properties were violated
-ok    StartOnlyDispute               7976 states    68s  found: Temporal properties were violated
-ok    NoDisputeCheck                  381 states     4s  found: Invariant NoHonestAnchorRejected is violated
-ok    AllAnchorLocator                  8 states     5s  found: Temporal properties were violated
-ok    NoStaleOnReject                9833 states     6s  found: Invariant NoHonestPunished is violated
-ok    FindingOrphanExtension         5171 states     6s  found: Invariant NoHonestPunished is violated
-ok    FindingOrphanAnchor             220 states     4s  found: Invariant NoHonestPunished is violated
-ok    FindingStaleSlot              40978 states     7s  found: Invariant NoHonestPunished is violated
-ok    FindingLongOrphan                12 states     5s  found: Temporal properties were violated
-ok    FindingStopReject             37628 states     7s  found: Invariant NoHonestPunished is violated
-ok    StopRejectsFrom              380300 states    15s  no violation
+ok    FullLocatorDrop                   8 states     2s  found: Temporal properties were violated
+ok    MasterBogus                   12700 states     4s  found: Temporal properties were violated
+ok    NoAnchorLocator               26227 states    66s  found: Temporal properties were violated
+ok    StartOnlyDispute              17361 states    67s  found: Temporal properties were violated
+ok    NoDisputeCheck                  354 states     2s  found: Invariant NoHonestAnchorRejected is violated
+ok    AllAnchorLocator                  8 states     2s  found: Temporal properties were violated
+ok    NoStaleOnReject               10237 states     2s  found: Invariant NoHonestPunished is violated
+ok    NoStopCascade                 42350 states     3s  found: Invariant NoHonestPunished is violated
+ok    NoReorgRewind                  5297 states     3s  found: Invariant NoHonestPunished is violated
+ok    NoReorgRewindAnchor             233 states     2s  found: Invariant NoHonestPunished is violated
+ok    FindingStaleSlot              45253 states     3s  found: Invariant NoHonestPunished is violated
+ok    FindingLongOrphan                12 states     3s  found: Temporal properties were violated
 ```
 
-The two liveness checks of the shipped design take most of the time. Pass
-config names to `check.sh` to run a subset, for example
+The liveness checks of the shipped design take most of the time, about 25
+minutes in all, and `FixedStackedLive` alone takes about 19. Pass config
+names to `check.sh` to run a subset, for example
 `formal/tla/check.sh Fixed NoDisputeCheck`.
 
 ### Abstractions
@@ -138,9 +147,9 @@ config names to `check.sh` to run a subset, for example
   validation, or whose staged range sits behind a slow commit.
 - A byzantine peer names bogus anchors only at heights with no anchor, and
   does not send replies crafted to contradict honest anchors. Go rejects an
-  anchor any reply contradicts, and rejects the recorded anchor on a conflict,
-  without punishing either side, by design (`conflictAnchor`); that is a
-  bounded liveness cost outside this model.
+  anchor any reply contradicts, and on a conflict rejects the recorded anchor
+  and those above it, without punishing either side, by design
+  (`conflictAnchor`); that is a bounded liveness cost outside this model.
 - An honest discovery match that names a height holding another untrusted
   anchor replaces it, standing for Go's conflict rejection followed by the
   replanned span's honest answer.
@@ -186,7 +195,7 @@ Theorems:
   every earlier design stall, proved for all chain lengths and caps.
 
 `lake exe forkselect-vectors` prints the vectors: for each of twelve stored
-chains and anchor sets, every reply on each branch around the store read
+chains and anchor sets the shipped driver can reach, every reply on each branch around the store read
 against each request start, with the relation, the contradicted anchor and
 the verdict the model computes, and the locator for every start height.
 `formal/gen-vectors.sh` writes them to
@@ -196,12 +205,14 @@ against each one.
 
 ## Findings
 
-Each finding is a TLC counterexample against the shipped design. The first
-two and the fourth punish an honest peer; the third stops sync.
+Each finding was a TLC counterexample against the shipped design. Findings 1
+and 4 are fixed by a3a11a3 and e12833f; their old behavior is kept behind
+`Rule` as `NoReorgRewind` and `NoStopCascade`. Findings 2 and 3 are open: 2
+punishes an honest peer, and 3 stops sync.
 
-1. **An anchor above an orphaned tip outlives the reorg, and the honest
-   answer to its request is dropped** (`FindingOrphanExtension`,
-   `FindingOrphanAnchor`). The stored tip is orphan 4 of a fork at 3. A peer
+1. **Fixed in a3a11a3. An anchor above an orphaned tip outlived the reorg,
+   and the honest answer to its request was dropped** (`NoReorgRewind`,
+   `NoReorgRewindAnchor`). The stored tip is orphan 4 of a fork at 3. A peer
    names an anchor above it, either a byzantine peer extending the orphaned
    branch or an honest peer still on it, or a node that was mid-sync on that
    branch. Discovery from that anchor goes to an honest peer, whose answer
@@ -215,20 +226,27 @@ two and the fourth punish an honest peer; the third stops sync.
    honest peer is quarantined and disconnected. A Go test of this exact case
    (store honest 5, anchor orphan 6, request tracked from it, reply of honest
    4 and 5) shows `handleAnchorHeaders` returning no effects and the request
-   still active. One fix: on a reorg, discard the anchors and requests above
-   the fork point that the new tip does not connect to.
+   still active. The fix rewinds to the fork before advancing
+   (`Driver.rewindTo`, used on a reorg and on a checkpoint rollback):
+   `rewindCommittedTip` deletes every anchor above the fork except
+   checkpoints, and `Session.DropRequestsAbove` (c75f425) marks every
+   discovery and range request that starts above the fork stale, so its late
+   answer is absorbed. `FixedOrphanExtension` and `FixedOrphanAnchor` pass
+   safety and liveness, and `FixedStacked` covers range leases across a
+   reorg. The model does not cover checkpoint rollback.
 
-2. **One stale slot per peer** (`FindingStaleSlot`). `Session` holds one
+2. **Open. One stale slot per peer** (`FindingStaleSlot`). `Session` holds one
    `StaleRequest` per peer. If two requests to the same peer are dropped
    before either answer lands (say a rejection, then a commit that prunes the
    replacement), the first late answer clears the slot and the second goes to
    the tip path, where headers from an anchor above the tip do not connect.
-   In Go this punishes the peer only if it holds the serial lease or sync is current, so the
-   harm is smaller than in the model, which assumes the worst case. The
+   In Go this punishes the peer only if it holds the serial lease or sync
+   is current, so the harm is smaller than in the model, which assumes the worst case. The
    `Fixed` configs scope this out by not dispatching to a peer while its
    stale slot is full.
 
-3. **An orphaned branch at least as long as the header cap never reorgs**
+3. **Open. An orphaned branch at least as long as the header cap never
+   reorgs**
    (`FindingLongOrphan`). An honest answer from the fork point carries at
    most `Cap` headers, so when the orphaned branch is `Cap` or more blocks
    past the fork, the honest branch in the reply never has more work.
@@ -236,22 +254,22 @@ two and the fourth punish an honest peer; the third stops sync.
    does nothing on a tie, and the next request asks the same question. With
    production's cap of 2,000 this needs an orphaned branch of 2,000 blocks,
    which is out of reach in practice. The serial path before this series
-   likely has the same limit; that was not checked. A related gap: past the store locator's first ten
-   steps, its spacing doubles and exceeds 2,000 at depths of about 2,057 to
+   likely has the same limit; that was not checked. A related gap: past
+   the store locator's first ten steps, its spacing doubles and exceeds 2,000 at depths of about 2,057 to
    2,104 and 4,105 to 6,200 blocks below the tip, so an honest answer may not
    reach the fork point at all there.
 
-4. **A contradicted range stop rejects only that anchor, and the bogus
-   anchor stacked on it is stranded** (`FindingStopReject`). With the stored
-   tip at honest 3, a byzantine peer names bogus 5, then bogus 7 from it. A
-   range from 3 to bogus 5 goes to an honest peer, whose headers end at
-   honest 5. `handleRangeHeaders` sees the stop contradicted and calls
-   `rejectUntrustedAnchor`, which rejects bogus 5 alone (`RejectAnchor`).
-   Bogus 7 stays live, now more than `Cap` above the tip with nothing in
-   between. Discovery from it gets an honest answer of 4 and 5, which reaches
-   no live anchor above the tip, so it is dropped and the request times out
-   on the honest peer. The vector case "stacked bogus anchors with a rejected
-   one", start bogus 8, honest reply from 4 with two headers, shows Go's
-   `handleUnmatchedAnchor` dropping it. The discovery path already rejects
-   through `rejectAnchorsFrom`; doing the same for a contradicted stop
-   (`Rule = "StopRejectsFrom"`) passes every invariant over 380,300 states.
+4. **Fixed in e12833f. A contradicted range stop rejected only that anchor,
+   and the bogus anchor stacked on it was stranded** (`NoStopCascade`). With
+   the stored tip at honest 3, a byzantine peer names bogus 5, then bogus 7
+   from it. A range from 3 to bogus 5 goes to an honest peer, whose headers
+   end at honest 5. `handleRangeReply` saw the stop contradicted and called
+   `rejectUntrustedAnchor`, which rejected bogus 5 alone (`RejectAnchor`).
+   Bogus 7 stayed live, more than `Cap` above the tip with nothing in
+   between. Discovery from it got an honest answer of 4 and 5, which reaches
+   no live anchor above the tip, so it was dropped and the request timed out
+   on the honest peer. The fix, `rejectAnchorAndAbove`, rejects the stop and,
+   if it was rejected, every untrusted anchor above it, as discovery already
+   did through `rejectAnchorsFrom`. `FixedStacked` and `FixedStackedLive`
+   pass. The vectors no longer hold a live anchor above a rejected one, since
+   the shipped driver cannot reach that state.
