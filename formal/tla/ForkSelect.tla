@@ -19,7 +19,7 @@
 (*   Forks          Driver.replyAgainstStore.                              *)
 (*   Contradicted   Driver.contradictedAnchor.                             *)
 (*   RejectFrom     Driver.rejectAnchorsFrom with Session.discardInvalidated.*)
-(*   ReorgWins      Driver.handleReorgCommitted with Session.DropAnchorsFrom.*)
+(*   ChainStore     Driver.handleReorgCommitted and Driver.rewindTo.       *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets, TLC
 
@@ -65,7 +65,7 @@ CONSTANTS
 
 Rules == {"Fixed", "Master", "FullLocatorDrop", "NoAnchorLocator",
           "NoDisputeCheck", "StartOnlyDispute", "AllAnchorLocator",
-          "NoStaleOnReject", "StopRejectsFrom"}
+          "NoStaleOnReject", "NoStopCascade", "NoReorgRewind"}
 
 ASSUME Rule \in Rules
 ASSUME Fork <= OrphanTip /\ OrphanTip < N /\ Cap >= 1
@@ -258,11 +258,16 @@ define
         /\ \/ r.st.h \in R /\ r.st.h > tip /\ r.st.br = a[r.st.h]
            \/ r.kind = "R" /\ r.stop \in R
 
-    \* StopRejects is what a contradicted range stop rejects: the stop
-    \* alone, as RejectAnchor does, or under StopRejectsFrom the stop and
-    \* every anchor above it.
+    \* StopRejects is what a contradicted range stop rejects: the stop and
+    \* every anchor above it, as rejectAnchorAndAbove does, or under
+    \* NoStopCascade the stop alone, as RejectAnchor does.
     StopRejects(a, h) ==
-        IF Rule = "StopRejectsFrom" THEN Rejected(a, h) ELSE {h}
+        IF Rule = "NoStopCascade" THEN {h} ELSE Rejected(a, h)
+
+    \* ForkHeight is the highest height up to which the stored chain is
+    \* honest: the fork point a reorg onto the honest chain rewinds to.
+    ForkHeight ==
+        Max({h \in 0..tip : \A k \in 0..h : st[k] = H})
 
     StaleOnDiscard(r) == Rule # "NoStaleOnReject" \/ r.kind = "R"
 
@@ -383,10 +388,10 @@ DLoop:
                     elsif r.sb.br # H /\ r.stop > tip /\
                           anc[r.stop] = r.sb.br then
                         \* A range whose stop anchor the honest headers
-                        \* contradict: RejectAnchor drops that anchor
-                        \* alone, and the peer is blocked, not punished.
-                        \* Under StopRejectsFrom it drops the anchors above
-                        \* it too, as rejectAnchorsFrom does.
+                        \* contradict: the anchor is rejected, and the peer
+                        \* is blocked, not punished.
+                        \* The shipped rejectAnchorAndAbove drops the
+                        \* anchors above it too; NoStopCascade does not.
                         with RS = StopRejects(anc, r.stop),
                              D = {x \in Peers \ {dp} :
                                     Discarded(req[x], anc, RS)} do
@@ -482,22 +487,41 @@ CLoop:
             with f \in pend do
                 pend := pend \ {f};
                 if f.prev + f.cnt > tip then
-                    \* The branch has more work: reorg onto it.  Discovery
-                    \* requests from the replaced tip are dropped without a
-                    \* stale mark (DropAnchorsFrom), and ranges that start
-                    \* below the new tip go stale.
+                    \* The branch has more work: reorg onto it.  The
+                    \* shipped driver first rewinds to the fork (rewindTo):
+                    \* rewindCommittedTip deletes every anchor above it and
+                    \* makes every range that stops above it stale, and
+                    \* DropRequestsAbove marks each discovery and range
+                    \* request that starts above the fork stale, so its
+                    \* late answer is absorbed.  Ranges that start below
+                    \* the new tip go stale when it advances.  Under
+                    \* NoReorgRewind, discovery requests from the replaced
+                    \* tip are dropped without a stale mark
+                    \* (DropAnchorsFrom), anchors above the new tip
+                    \* survive, and only ranges that start below the new
+                    \* tip go stale.
                     with e = f.prev + f.cnt,
-                         DD = {y \in Peers : req[y].kind = "D" /\
-                                             req[y].st = TipBlk},
+                         fh = ForkHeight,
+                         DS = IF Rule = "NoReorgRewind" THEN {}
+                              ELSE {y \in Peers : req[y].kind \in {"D", "R"}
+                                                  /\ req[y].st.h > fh},
+                         DD = IF Rule = "NoReorgRewind"
+                              THEN {y \in Peers : req[y].kind = "D" /\
+                                                  req[y].st = TipBlk}
+                              ELSE {},
                          DR = {y \in Peers : req[y].kind = "R" /\
-                                             req[y].st.h < f.prev + f.cnt} do
+                                (req[y].st.h < e \/
+                                 (Rule # "NoReorgRewind" /\
+                                  req[y].stop > fh))} do
                         stale := [y \in Peers |->
-                            IF y \in DR THEN TRUE ELSE stale[y]];
-                        req := [y \in Peers |-> IF y \in DD \cup DR THEN NoReq
-                                                ELSE req[y]];
+                            IF y \in DR \cup DS THEN TRUE ELSE stale[y]];
+                        req := [y \in Peers |->
+                            IF y \in DD \cup DR \cup DS THEN NoReq
+                            ELSE req[y]];
                         st := [h \in Heights |-> IF h <= e THEN H ELSE st[h]];
-                        anc := [h \in Heights |-> IF h <= e THEN NONE
-                                                  ELSE anc[h]];
+                        anc := [h \in Heights |->
+                            IF h <= e \/ (Rule # "NoReorgRewind" /\ h > fh)
+                            THEN NONE ELSE anc[h]];
                         tip := e;
                     end with;
                 elsif f.prev + f.cnt < tip /\
@@ -638,7 +662,12 @@ Discarded(r, a, R) ==
 
 
 StopRejects(a, h) ==
-    IF Rule = "StopRejectsFrom" THEN Rejected(a, h) ELSE {h}
+    IF Rule = "NoStopCascade" THEN {h} ELSE Rejected(a, h)
+
+
+
+ForkHeight ==
+    Max({h \in 0..tip : \A k \in 0..h : st[k] = H})
 
 StaleOnDiscard(r) == Rule # "NoStaleOnReject" \/ r.kind = "R"
 
@@ -837,18 +866,28 @@ ChainStore == /\ \/ /\ CanCommit
                          /\ pend' = pend \ {f}
                          /\ IF f.prev + f.cnt > tip
                                THEN /\ LET e == f.prev + f.cnt IN
-                                         LET DD == {y \in Peers : req[y].kind = "D" /\
-                                                                  req[y].st = TipBlk} IN
-                                           LET DR == {y \in Peers : req[y].kind = "R" /\
-                                                                    req[y].st.h < f.prev + f.cnt} IN
-                                             /\ stale' =      [y \in Peers |->
-                                                         IF y \in DR THEN TRUE ELSE stale[y]]
-                                             /\ req' = [y \in Peers |-> IF y \in DD \cup DR THEN NoReq
-                                                                        ELSE req[y]]
-                                             /\ st' = [h \in Heights |-> IF h <= e THEN H ELSE st[h]]
-                                             /\ anc' = [h \in Heights |-> IF h <= e THEN NONE
-                                                                          ELSE anc[h]]
-                                             /\ tip' = e
+                                         LET fh == ForkHeight IN
+                                           LET DS == IF Rule = "NoReorgRewind" THEN {}
+                                                     ELSE {y \in Peers : req[y].kind \in {"D", "R"}
+                                                                         /\ req[y].st.h > fh} IN
+                                             LET DD == IF Rule = "NoReorgRewind"
+                                                       THEN {y \in Peers : req[y].kind = "D" /\
+                                                                           req[y].st = TipBlk}
+                                                       ELSE {} IN
+                                               LET DR == {y \in Peers : req[y].kind = "R" /\
+                                                           (req[y].st.h < e \/
+                                                            (Rule # "NoReorgRewind" /\
+                                                             req[y].stop > fh))} IN
+                                                 /\ stale' =      [y \in Peers |->
+                                                             IF y \in DR \cup DS THEN TRUE ELSE stale[y]]
+                                                 /\ req' =    [y \in Peers |->
+                                                           IF y \in DD \cup DR \cup DS THEN NoReq
+                                                           ELSE req[y]]
+                                                 /\ st' = [h \in Heights |-> IF h <= e THEN H ELSE st[h]]
+                                                 /\ anc' =    [h \in Heights |->
+                                                           IF h <= e \/ (Rule # "NoReorgRewind" /\ h > fh)
+                                                           THEN NONE ELSE anc[h]]
+                                                 /\ tip' = e
                                     /\ UNCHANGED punished
                                ELSE /\ IF f.prev + f.cnt < tip /\
                                           \E h \in (f.prev + 1)..(f.prev + f.cnt) : st[h] # H

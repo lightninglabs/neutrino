@@ -56,7 +56,10 @@ CHECKS=(
     "Fixed|pass"
     "FixedLive|pass"
     "FixedLate|pass"
-    "FixedRanges|pass"
+    "FixedStacked|pass"
+    "FixedStackedLive|pass"
+    "FixedOrphanExtension|pass"
+    "FixedOrphanAnchor|pass"
     "Master|$LIVENESS"
     "FullLocatorDrop|$LIVENESS"
     "MasterBogus|$LIVENESS"
@@ -65,12 +68,11 @@ CHECKS=(
     "NoDisputeCheck|$INV_REJECTED"
     "AllAnchorLocator|$LIVENESS"
     "NoStaleOnReject|$INV_PUNISHED"
-    "FindingOrphanExtension|$INV_PUNISHED"
-    "FindingOrphanAnchor|$INV_PUNISHED"
+    "NoStopCascade|$INV_PUNISHED"
+    "NoReorgRewind|$INV_PUNISHED"
+    "NoReorgRewindAnchor|$INV_PUNISHED"
     "FindingStaleSlot|$INV_PUNISHED"
     "FindingLongOrphan|$LIVENESS"
-    "FindingStopReject|$INV_PUNISHED"
-    "StopRejectsFrom|pass"
 )
 
 if [[ $# -gt 0 ]]; then
