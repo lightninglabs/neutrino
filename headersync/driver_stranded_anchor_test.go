@@ -155,9 +155,9 @@ func TestCheckpointRollbackDropsRequestsAbove(t *testing.T) {
 
 // TestRejectAnchorAndAbove checks that rejecting a contradicted anchor also
 // rejects the untrusted anchors discovered above it, and that a trusted
-// anchor is neither rejected itself nor starts a cascade. Before, a contradicted range stop at bogus 5 was rejected
-// alone, and bogus 7, built on it, stayed live where no honest reply could
-// reach it.
+// anchor is neither rejected itself nor starts a cascade. Before, a
+// contradicted range stop at bogus 5 was rejected alone, and bogus 7, built
+// on it, stayed live where no honest reply could reach it.
 func TestRejectAnchorAndAbove(t *testing.T) {
 	t.Parallel()
 
