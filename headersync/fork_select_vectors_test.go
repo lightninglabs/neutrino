@@ -1,3 +1,4 @@
+// nolint:tagliatelle // The vectors keep the Lean model's snake_case fields.
 package headersync
 
 import (
@@ -248,7 +249,8 @@ func verdictOf(start Hash, headers []*wire.BlockHeader, rel storeRelation,
 func TestForkSelectVectors(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile(filepath.Join("testdata", forkSelectVectorsFile))
+	path := filepath.Join("testdata", forkSelectVectorsFile)
+	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 
 	var vectors struct {
@@ -273,7 +275,9 @@ func TestForkSelectVectors(t *testing.T) {
 				}
 				got := d.anchorLocator(ctx, loc.StartHeight)
 				if len(want) == 0 {
-					require.Empty(t, got, "locator %+v", loc)
+					require.Empty(
+						t, got, "locator %+v", loc,
+					)
 					continue
 				}
 				require.Equal(t, want, got, "locator %+v", loc)
@@ -294,12 +298,20 @@ func TestForkSelectVectors(t *testing.T) {
 					ctx, headers, rel,
 				)
 				if c.Contradicted == nil {
-					require.False(t, ok, "contradicted %+v: "+
-						"got %d", c, anchor.Height)
+					require.False(
+						t, ok, "contradicted %+v: "+
+							"got %d", c,
+						anchor.Height,
+					)
 				} else {
-					require.True(t, ok, "contradicted %+v", c)
-					require.Equal(t, *c.Contradicted,
-						anchor.Height, "contradicted %+v", c)
+					require.True(
+						t, ok, "contradicted %+v", c,
+					)
+					require.Equal(
+						t, *c.Contradicted,
+						anchor.Height,
+						"contradicted %+v", c,
+					)
 				}
 
 				start := chains.header(t, c.Start).BlockHash()
