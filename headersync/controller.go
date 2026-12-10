@@ -634,19 +634,29 @@ func (s *Session) discardInvalidated(result InvalidationResult,
 				request.StartHash == anchor.Hash {
 
 				s.FinishAnchor(peerID)
-				s.MarkStale(peerID, StaleRequest{
-					Assignment: RangeAssignment{
-						PeerID:      peerID,
-						StartHeight: request.StartHeight,
-						StartHash:   request.StartHash,
-						StopHeight:  request.StopHeight,
-						StopHash:    request.StopHash,
-					},
-					ExpiresAt: staleUntil,
-				})
+				s.MarkStale(peerID, staleAnchor(
+					peerID, request, staleUntil,
+				))
 				break
 			}
 		}
+	}
+}
+
+// staleAnchor describes an in-flight discovery request as a stale request, so
+// its late reply is absorbed like one to a revoked range.
+func staleAnchor(peerID string, request AnchorRequest,
+	expiresAt time.Time) StaleRequest {
+
+	return StaleRequest{
+		Assignment: RangeAssignment{
+			PeerID:      peerID,
+			StartHeight: request.StartHeight,
+			StartHash:   request.StartHash,
+			StopHeight:  request.StopHeight,
+			StopHash:    request.StopHash,
+		},
+		ExpiresAt: expiresAt,
 	}
 }
 

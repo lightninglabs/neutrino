@@ -171,6 +171,7 @@ func (d *Driver) anchorLocator(ctx context.Context, height uint32) []Hash {
 	for _, anchor := range anchors {
 		if anchor.Height > tipHeight && anchor.Height < height &&
 			!anchor.Rejected {
+
 			below = append(below, anchor)
 		}
 	}
