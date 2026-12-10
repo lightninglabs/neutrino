@@ -168,27 +168,41 @@ func TestAnchorForkReplyIsJudged(t *testing.T) {
 	require.False(t, f.driver.runtime.manager.TrustsTipPeer("a"))
 }
 
-// TestSessionDropAnchorsAbove checks that only the requests that start above
-// the given height are dropped, and that each is left stale so its late reply
-// is absorbed.
-func TestSessionDropAnchorsAbove(t *testing.T) {
+// TestSessionDropRequestsAbove checks that only the discovery and range
+// requests that start above the given height are dropped, and that each is
+// left stale so its late reply is absorbed.
+func TestSessionDropRequestsAbove(t *testing.T) {
 	t.Parallel()
 
 	session := NewSession()
 	session.TrackAnchor("a", AnchorRequest{StartHeight: 5})
 	session.TrackAnchor("b", AnchorRequest{StartHeight: 4})
 	session.TrackAnchor("c", AnchorRequest{StartHeight: 3})
+	session.TrackRange("d", RangeRequest{
+		Assignment: RangeAssignment{StartHeight: 4},
+	})
+	session.TrackRange("e", RangeRequest{
+		Assignment: RangeAssignment{StartHeight: 3},
+	})
 
-	require.Equal(t, 2, session.DropAnchorsAbove(3, time.Now()))
+	require.Equal(t, 3, session.DropRequestsAbove(3, time.Now()))
 	require.False(t, session.AnchorActive("a"))
 	require.False(t, session.AnchorActive("b"))
 	require.True(t, session.AnchorActive("c"))
-
-	stale, ok := session.PopStale("a")
-	require.True(t, ok)
-	require.EqualValues(t, 5, stale.Assignment.StartHeight)
-	_, ok = session.PopStale("c")
+	_, ok := session.ActiveRange("d")
 	require.False(t, ok)
+	_, ok = session.ActiveRange("e")
+	require.True(t, ok)
+
+	for _, peer := range []string{"a", "b", "d"} {
+		stale, ok := session.PopStale(peer)
+		require.True(t, ok, peer)
+		require.Greater(t, stale.Assignment.StartHeight, uint32(3))
+	}
+	for _, peer := range []string{"c", "e"} {
+		_, ok := session.PopStale(peer)
+		require.False(t, ok, peer)
+	}
 }
 
 // TestUnmatchedAnchorReplyStillDropped checks that an unmatched reply that is

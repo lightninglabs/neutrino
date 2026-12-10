@@ -78,6 +78,12 @@ func TestReorgDropsAnchorsAboveFork(t *testing.T) {
 		StopHeight: 6,
 	})
 	d.session.TrackAnchor("c", AnchorRequest{StartHeight: 2})
+	d.session.TrackRange("d", RangeRequest{
+		Assignment: RangeAssignment{
+			StartHeight: 6, StartHash: orphan6.Header.BlockHash(),
+			StopHeight: 8,
+		},
+	})
 
 	d.handleReorgCommitted(t.Context(), ReorgCommitted{
 		PeerID: "a",
@@ -105,12 +111,51 @@ func TestReorgDropsAnchorsAboveFork(t *testing.T) {
 		_, ok := d.session.PopStale(peer)
 		require.True(t, ok, peer)
 	}
+	_, ok := d.session.ActiveRange("d")
+	require.False(t, ok)
+	_, ok = d.session.PopStale("d")
+	require.True(t, ok)
 	require.True(t, d.session.AnchorActive("c"))
+}
+
+// TestCheckpointRollbackDropsRequestsAbove checks that a rollback to a
+// checkpoint drops the anchors above it and leaves the requests that start
+// above it stale. A reply to one of them from an honest peer connects at or
+// below the checkpoint, so it would otherwise be dropped and time out.
+func TestCheckpointRollbackDropsRequestsAbove(t *testing.T) {
+	t.Parallel()
+
+	sc := vectorScenario{
+		ForkOrphan: 3,
+		ForkBogus:  5,
+		Store:      vectorBlock{Branch: "orphan", Height: 6},
+		Anchors:    []vectorAnchor{{Branch: "orphan", Height: 8}},
+	}
+	chains := newVectorChains(sc.ForkOrphan, sc.ForkBogus)
+	d := withController(newVectorDriver(t, sc, chains))
+
+	orphan8 := chains.header(t, vectorBlock{Branch: "orphan", Height: 8})
+	d.session.TrackAnchor("a", AnchorRequest{
+		StartHeight: 8, StartHash: orphan8.BlockHash(), StopHeight: 10,
+	})
+	d.session.TrackAnchor("b", AnchorRequest{StartHeight: 2})
+
+	honest3 := chains.header(t, vectorBlock{Branch: "honest", Height: 3})
+	d.handleCheckpointRolledBack(t.Context(), CheckpointRolledBack{
+		PeerID: "x",
+		Node:   headerlist.Node{Header: *honest3, Height: 3},
+	})
+
+	require.NotContains(t, anchorsByHeight(t, d), uint32(8))
+	require.False(t, d.session.AnchorActive("a"))
+	_, ok := d.session.PopStale("a")
+	require.True(t, ok)
+	require.True(t, d.session.AnchorActive("b"))
 }
 
 // TestRejectAnchorAndAbove checks that rejecting a contradicted anchor also
 // rejects the untrusted anchors discovered above it, and that a trusted
-// anchor stops it. Before, a contradicted range stop at bogus 5 was rejected
+// anchor is neither rejected itself nor starts a cascade. Before, a contradicted range stop at bogus 5 was rejected
 // alone, and bogus 7, built on it, stayed live where no honest reply could
 // reach it.
 func TestRejectAnchorAndAbove(t *testing.T) {
@@ -149,4 +194,32 @@ func TestRejectAnchorAndAbove(t *testing.T) {
 	require.True(t, anchors[5].Rejected)
 	require.True(t, anchors[7].Rejected)
 	require.False(t, anchors[9].Rejected)
+}
+
+// TestConflictAnchorRejectsAbove checks that a discovery reply conflicting
+// with an untrusted anchor rejects the anchors discovered above it too.
+func TestConflictAnchorRejectsAbove(t *testing.T) {
+	t.Parallel()
+
+	sc := vectorScenario{
+		ForkOrphan: 3,
+		ForkBogus:  3,
+		Store:      vectorBlock{Branch: "honest", Height: 3},
+		Anchors: []vectorAnchor{
+			{Branch: "bogus", Height: 5},
+			{Branch: "bogus", Height: 7},
+		},
+	}
+	chains := newVectorChains(sc.ForkOrphan, sc.ForkBogus)
+	d := withController(newVectorDriver(t, sc, chains))
+
+	bogus5 := chains.header(t, vectorBlock{Branch: "bogus", Height: 5})
+	honest3 := chains.header(t, vectorBlock{Branch: "honest", Height: 3})
+	d.conflictAnchor(t.Context(), View{}, "a", AnchorRequest{
+		StartHeight: 3, StartHash: honest3.BlockHash(), StopHeight: 6,
+	}, Anchor{Height: 5, Hash: bogus5.BlockHash()})
+
+	anchors := anchorsByHeight(t, d)
+	require.True(t, anchors[5].Rejected)
+	require.True(t, anchors[7].Rejected)
 }

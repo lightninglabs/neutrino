@@ -644,9 +644,11 @@ func (d *Driver) contradictedAnchor(ctx context.Context,
 }
 
 // rejectAnchorsFrom rejects every untrusted anchor at or above height.
-// Discovery always continues from the highest anchor, so each anchor above a
-// rejected one was discovered by building on it, and no honest reply can reach
-// it while the rejected one is gone.
+// Discovery continues from the highest anchor, so the anchors above a rejected
+// one were almost always discovered by building on it, and no honest reply can
+// reach them while it is gone. Two short replies from one start can record
+// anchors that don't build on each other; rejecting both then costs only
+// rediscovery, since rejection punishes no peer.
 func (d *Driver) rejectAnchorsFrom(ctx context.Context, tag string,
 	height uint32, timeout time.Duration) {
 
