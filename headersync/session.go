@@ -308,6 +308,25 @@ func (s *Session) AnchorActive(peerID string) bool {
 	return ok
 }
 
+// DropAnchorsFrom stops and removes every in-flight discovery request that
+// starts at the given hash, and returns how many it removed. It is used once
+// that hash is no longer on our chain, since no reply to those requests can
+// match any more.
+func (s *Session) DropAnchorsFrom(startHash Hash) int {
+	var dropped int
+	for peerID, request := range s.anchorRequests {
+		if request.StartHash != startHash {
+			continue
+		}
+
+		stopTimer(request.Timer)
+		delete(s.anchorRequests, peerID)
+		dropped++
+	}
+
+	return dropped
+}
+
 // ActiveAnchor returns the peer's in-flight anchor discovery request.
 func (s *Session) ActiveAnchor(peerID string) (AnchorRequest, bool) {
 	request, ok := s.anchorRequests[peerID]

@@ -36,6 +36,13 @@ type TipHeaders struct {
 	// tip-following lease.
 	holdsLease bool
 
+	// answersProbe is set by the driver when the message answers a
+	// discovery or range request of ours and leaves our stored chain. A
+	// fork in it is judged like one from the lease holder, since we asked
+	// the peer where its chain goes, but the sender does not take the
+	// lease: it becomes the sync peer only if its branch wins.
+	answersProbe bool
+
 	// HeadersSynced is set when the node believes it is current.
 	HeadersSynced bool
 }
@@ -416,7 +423,9 @@ func (d *Driver) locateFork(event TipHeaders,
 	// reorg, in which case we'll either change our sync
 	// peer or disconnect the peer that sent us these bad
 	// headers.
-	if !event.holdsLease && !event.HeadersSynced {
+	if !event.holdsLease && !event.answersProbe &&
+		!event.HeadersSynced {
+
 		return unattached(errIgnoreTipHeaders)
 	}
 
@@ -772,6 +781,18 @@ func (d *Driver) handleReorgCommitted(ctx context.Context,
 	effects = append(effects, SetSyncPeer{
 		PeerID: peerID, UnlessGone: true,
 	})
+
+	// Discovery requests that started at the tip we just left can no
+	// longer be answered: no reply to them starts at a header of our
+	// chain. Drop them, so they don't time out and cost honest peers
+	// their connection. Ranges below the new tip go stale when it
+	// advances.
+	dropped := d.session.DropAnchorsFrom(event.Reorg.ExpectedTip.Hash)
+	if dropped > 0 {
+		log.Debugf("headersync dropped %d discovery requests from "+
+			"the replaced tip %s", dropped,
+			event.Reorg.ExpectedTip.Hash)
+	}
 
 	d.tip.Reset(event.Reorg.Fork)
 	d.tip.Extend(nodes)

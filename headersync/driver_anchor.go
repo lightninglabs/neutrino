@@ -511,9 +511,9 @@ func (d *Driver) handleAnchorReplanned(event anchorReplanned) []DriverEffect {
 // that reply lands says why:
 //
 //   - It leaves our stored chain at or below the tip. Our tip is not on the
-//     peer's chain, and no discovery reply from it can ever match. The peer
-//     goes to the serial path, whose full locator finds the fork point and
-//     which reorgs onto a branch with more work.
+//     peer's chain, and no discovery reply from it can ever match. The reply
+//     goes to the serial path as a fork to judge, and the chain store reorgs
+//     onto it only if it has more work.
 //   - It holds a different header than a known anchor at that anchor's
 //     height. The peer does not have the anchor, and the request may start
 //     at it or above it. As with any conflicting anchor, the untrusted
@@ -539,10 +539,7 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
 			"the fork point", peerID, request.StartHeight,
 			reply.forkHeight, reply.tipHeight)
 
-		effects = append(effects, d.startSerialSync(BeginSync{
-			BestPeerID: peerID,
-			TipHeight:  reply.tipHeight,
-		})...)
+		effects = append(effects, d.followFork(peerID, headers)...)
 
 		return effects
 	}
@@ -579,6 +576,21 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
 	}
 
 	return effects
+}
+
+// followFork passes a reply that leaves our stored chain to the serial path as
+// a fork to judge. The serial path checks the branch and its checkpoints, and
+// the chain store switches to it only if it has more work. Requests to other
+// peers stay in flight, and the sender becomes the sync peer only if its
+// branch wins, in handleReorgCommitted.
+func (d *Driver) followFork(peerID string,
+	headers []*wire.BlockHeader) []DriverEffect {
+
+	return d.handleTipHeaders(TipHeaders{
+		PeerID:       peerID,
+		Headers:      headers,
+		answersProbe: true,
+	})
 }
 
 // contradictedAnchor returns the lowest known anchor above the stored tip that

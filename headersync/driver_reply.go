@@ -412,7 +412,7 @@ func (d *Driver) rejectUntrustedAnchor(ctx context.Context, tag string,
 // reply that leaves our stored chain, or contradicts a known anchor, means
 // the peer cannot serve the range, so the range fails and its lease is
 // released now rather than when the request times out and quarantines the
-// peer. A fork sends the peer to the serial path. A contradicted untrusted
+// peer. A fork goes to the serial path to be judged. A contradicted untrusted
 // anchor is rejected with the anchors above it, and as with a contradicted
 // stop anchor the peer is blocked for the cooldown rather than punished. A
 // peer that contradicts a trusted anchor is rejected. Any other unmatched
@@ -466,10 +466,7 @@ func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
 
 	switch {
 	case reply.forks:
-		effects = append(effects, d.startSerialSync(BeginSync{
-			BestPeerID: peerID,
-			TipHeight:  reply.tipHeight,
-		})...)
+		effects = append(effects, d.followFork(peerID, headers)...)
 
 		return effects
 
