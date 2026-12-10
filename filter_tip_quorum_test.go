@@ -282,8 +282,9 @@ func TestUncheckpointedQuorumHoldsAcrossRetries(t *testing.T) {
 
 // TestCFHeaderQuorum checks the quorum rule for any set of peers: a peer that
 // answered counts, a peer that disconnected counts even if it reconnected, a
-// peer still connected that didn't answer doesn't, and one reply is never
-// enough while another peer counts.
+// peer we asked that is still connected and didn't answer doesn't, a peer that
+// connected after we noted who to ask counts, each address counts once, and
+// one reply is never enough while another peer counts.
 func TestCFHeaderQuorum(t *testing.T) {
 	t.Parallel()
 
@@ -323,9 +324,28 @@ func TestCFHeaderQuorum(t *testing.T) {
 
 		// A peer that connected after we noted who to ask can still
 		// answer, and counts.
-		if rapid.Bool().Draw(t, "late") {
+		late := rapid.Bool().Draw(t, "late")
+		if late {
 			answered["late:8333"] = struct{}{}
 			counted++
+		}
+
+		// A peer that connected after we noted who to ask and didn't
+		// answer was never asked, so it counts too, once.
+		joined := rapid.IntRange(0, 3).Draw(t, "joined")
+		for i := 0; i < joined; i++ {
+			after = append(after, cfHeaderPeer{
+				addr: joinedPeerAddr(i), id: int32(200 + i),
+			})
+			counted++
+		}
+		if rapid.Bool().Draw(t, "late joined") {
+			after = append(after, cfHeaderPeer{
+				addr: "late:8333", id: 300,
+			})
+			if !late {
+				counted++
+			}
 		}
 
 		need := cfHeaderQuorum(
@@ -569,4 +589,10 @@ func TestUncheckpointedQuorumCountsPeersGoneBetweenRounds(t *testing.T) {
 	_, height, err = cfStore.ChainTip()
 	require.NoError(t, err)
 	require.Equal(t, uint32(blockTip), height)
+}
+
+// joinedPeerAddr returns the address of the i-th peer that connected during a
+// round.
+func joinedPeerAddr(i int) string {
+	return fmt.Sprintf("joined%d:8333", i)
 }

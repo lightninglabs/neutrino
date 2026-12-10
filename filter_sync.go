@@ -1617,10 +1617,12 @@ func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 // for the same stop block or the next, until it answers, is asked again and
 // stays connected, or cfHeaderQuorumHold passes, so a round can't accept from
 // whoever is left what the peers that left would have outvoted. A connection
-// still up that never answered doesn't count, as an honest peer with the block
-// answers one of our tries, so a silent peer either doesn't have the block yet
-// or won't serve it, and neither should hold sync back. A peer that answered
-// always counts, even if it connected after we noted who to ask.
+// we asked that is still up and never answered doesn't count, as an honest
+// peer with the block answers one of our tries, so a silent peer either doesn't
+// have the block yet or won't serve it, and neither should hold sync back. A
+// connection that came up after we noted who to ask counts, since it was never
+// asked. A peer that answered always counts, even if it connected after we
+// noted who to ask. Each address counts once.
 func cfHeaderQuorum(departed map[string]time.Time, before,
 	after []cfHeaderPeer, answered map[string]struct{},
 	now time.Time) int {
@@ -1644,16 +1646,34 @@ func cfHeaderQuorum(departed map[string]time.Time, before,
 		departed[peer.addr] = now.Add(cfHeaderQuorumHold)
 	}
 
-	counted := len(answered)
+	counted := make(map[string]struct{}, len(answered)+len(after))
+	for addr := range answered {
+		counted[addr] = struct{}{}
+	}
 	for addr, until := range departed {
 		if !now.Before(until) {
 			delete(departed, addr)
 			continue
 		}
-		counted++
+		counted[addr] = struct{}{}
 	}
 
-	return counted/2 + 1
+	// A connection that came up after we noted who to ask was never asked,
+	// so its silence says nothing about whether it has the block. It
+	// counts, so the peers that happened to be up when the round started
+	// can't decide for the ones that just joined. Once it's asked in a
+	// later round, the rule for silent peers applies to it.
+	asked := make(map[string]struct{}, len(before))
+	for _, peer := range before {
+		asked[peer.addr] = struct{}{}
+	}
+	for _, peer := range after {
+		if _, ok := asked[peer.addr]; !ok {
+			counted[peer.addr] = struct{}{}
+		}
+	}
+
+	return len(counted)/2 + 1
 }
 
 // departedPeers returns the peers that left during recent uncheckpointed
