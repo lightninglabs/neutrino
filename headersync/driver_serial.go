@@ -36,6 +36,12 @@ type TipHeaders struct {
 	// tip-following lease.
 	holdsLease bool
 
+	// answersProbe is set by the driver when the message answers a
+	// discovery request we sent to the peer from our durable tip. A fork
+	// in such a message is judged like one from the lease holder: we
+	// asked the peer where its chain leaves ours.
+	answersProbe bool
+
 	// HeadersSynced is set when the node believes it is current.
 	HeadersSynced bool
 }
@@ -198,7 +204,8 @@ var errForkUnattached = errors.New("fork does not attach to the chain")
 // that turns a failure into effects is tipFailureEffects.
 func (d *Driver) handleTipHeaders(event TipHeaders) []DriverEffect {
 	// The lease decides whose headers we trust before we're synced.
-	event.holdsLease = d.runtime.manager.TrustsTipPeer(event.PeerID)
+	event.holdsLease = event.answersProbe ||
+		d.runtime.manager.TrustsTipPeer(event.PeerID)
 
 	return fn.AndThen(
 		requireConnected(event), d.applyTipHeaders,
@@ -772,6 +779,17 @@ func (d *Driver) handleReorgCommitted(ctx context.Context,
 	effects = append(effects, SetSyncPeer{
 		PeerID: peerID, UnlessGone: true,
 	})
+
+	// Discovery requests that started at the tip we just left can no
+	// longer be answered: no reply to them starts at a header of our
+	// chain. Drop them, so they don't time out and cost honest peers
+	// their connection.
+	dropped := d.session.DropAnchorsFrom(event.Reorg.ExpectedTip.Hash)
+	if dropped > 0 {
+		log.Debugf("headersync dropped %d discovery requests from "+
+			"the replaced tip %s", dropped,
+			event.Reorg.ExpectedTip.Hash)
+	}
 
 	d.tip.Reset(event.Reorg.Fork)
 	d.tip.Extend(nodes)

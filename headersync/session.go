@@ -295,6 +295,36 @@ func (s *Session) TimeoutAnchor(peerID string, requestID uint64,
 	return request, true
 }
 
+// AnchorStartHash returns the start hash of the peer's in-flight anchor
+// discovery request, if it has one.
+func (s *Session) AnchorStartHash(peerID string) (Hash, bool) {
+	request, ok := s.anchorRequests[peerID]
+	if !ok {
+		return Hash{}, false
+	}
+
+	return request.StartHash, true
+}
+
+// DropAnchorsFrom stops and removes every in-flight anchor discovery request
+// that starts at the given hash, and returns how many it removed. It is used
+// once that hash is no longer on our chain, since no reply to those requests
+// can match any more.
+func (s *Session) DropAnchorsFrom(startHash Hash) int {
+	var dropped int
+	for peerID, request := range s.anchorRequests {
+		if request.StartHash != startHash {
+			continue
+		}
+
+		stopTimer(request.Timer)
+		delete(s.anchorRequests, peerID)
+		dropped++
+	}
+
+	return dropped
+}
+
 // AnchorActive returns true when a peer already has an in-flight anchor
 // discovery request.
 func (s *Session) AnchorActive(peerID string) bool {

@@ -86,6 +86,14 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		return effects, true
 	}
 	if !ok {
+		// A reply that attaches below our durable tip means the tip
+		// is not on the peer's chain. Discovery can never match such
+		// a reply, so hand it to the serial path, which validates the
+		// fork and lets the chain store reorg on greater work.
+		if d.anchorReplyForks(peerID, headers) {
+			return d.followAnchorFork(peerID, headers), true
+		}
+
 		// Keep unmatched replies out of the compatibility path while
 		// discovery waits for a different locator response.
 		return effects, d.session.AnchorActive(peerID)
@@ -486,4 +494,65 @@ func (d *Driver) handleAnchorReplanned(event anchorReplanned) []DriverEffect {
 	effects = append(effects, StartSync{})
 
 	return effects
+}
+
+// anchorReplyForks reports whether an unmatched reply to the peer's discovery
+// request shows that our durable tip is not on the peer's chain. That is the
+// case when the request started at the durable tip, and the first header of
+// the reply we do not know builds on a header we store below that tip.
+func (d *Driver) anchorReplyForks(peerID string,
+	headers []*wire.BlockHeader) bool {
+
+	startHash, ok := d.session.AnchorStartHash(peerID)
+	if !ok || len(headers) == 0 || !HeadersConnected(headers) {
+		return false
+	}
+
+	// Only a request anchored at the durable tip can be answered by a
+	// fork of it. A lookahead request starts above the durable tip, and
+	// an unmatched reply to it says nothing about the tip.
+	tipHeader, tipHeight, err := d.tip.StoreTip()
+	if err != nil || tipHeader.BlockHash() != startHash {
+		return false
+	}
+
+	for _, header := range headers {
+		hash := header.BlockHash()
+		if _, _, err := d.tip.FetchHeader(&hash); err == nil {
+			continue
+		}
+
+		// This is the first header we do not know. It is a fork of
+		// our chain only if its parent is stored below the tip.
+		_, parentHeight, err := d.tip.FetchHeader(&header.PrevBlock)
+		if err != nil {
+			return false
+		}
+
+		return header.PrevBlock != startHash && parentHeight < tipHeight
+	}
+
+	return false
+}
+
+// followAnchorFork takes the reply as the answer to the peer's discovery
+// request, and passes it to the serial path as a fork to judge. The serial
+// path checks the branch and its checkpoints, and the chain store only
+// switches to it if it has more work. The requests of the other peers stay in
+// flight, and the sender only becomes the sync peer if its branch wins.
+func (d *Driver) followAnchorFork(peerID string,
+	headers []*wire.BlockHeader) []DriverEffect {
+
+	request, _ := d.session.FinishAnchor(peerID)
+
+	log.Infof("headersync anchor_reply_forks peer=%s start_height=%d "+
+		"header_count=%d: durable tip %s is not on the peer's chain, "+
+		"judging the fork on the serial path", peerID,
+		request.StartHeight, len(headers), request.StartHash)
+
+	return d.handleTipHeaders(TipHeaders{
+		PeerID:       peerID,
+		Headers:      headers,
+		answersProbe: true,
+	})
 }
