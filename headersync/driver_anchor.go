@@ -7,6 +7,7 @@ package headersync
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/btcsuite/btcd/wire/v2"
 )
@@ -92,7 +93,7 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		}
 
 		return d.handleUnmatchedAnchor(
-			ctx, peerID, request, headers,
+			ctx, view, peerID, request, headers,
 		), true
 	}
 
@@ -504,34 +505,33 @@ func (d *Driver) handleAnchorReplanned(event anchorReplanned) []DriverEffect {
 }
 
 // handleUnmatchedAnchor handles a reply to a discovery request that does not
-// start at the request's start hash. Discovery requests carry our full block
-// locator after the start hash, so a peer that does not know the start hash
-// answers from the newest stored block it does know, and where that reply
-// lands says why:
+// start at the request's start hash. Requests name the known anchors above
+// our tip and then our stored chain in the locator, so a peer that does not
+// know the start answers from the newest of those it does know, and where
+// that reply lands says why:
 //
 //   - It leaves our stored chain at or below the tip. Our tip is not on the
 //     peer's chain, and no discovery reply from it can ever match. The peer
 //     goes to the serial path, whose full locator finds the fork point and
 //     which reorgs onto a branch with more work.
-//   - It stays on our stored chain, starts below the request's start, and
-//     carries a different header at the start height. The peer does not
-//     have the anchor the request starts from. A reply that carries the
-//     anchor, or ends below it, is most likely a late answer to an earlier
-//     request and proves nothing. As with
-//     any conflicting anchor, the untrusted anchor is rejected and neither
-//     side is punished, since nothing proves which one lied.
+//   - It holds a different header than a known anchor at that anchor's
+//     height. The peer does not have the anchor, and the request may start
+//     at it or above it. As with any conflicting anchor, the untrusted
+//     anchor is rejected, along with the anchors discovered above it, and
+//     neither side is punished, since nothing proves which one lied. A reply
+//     that contradicts a trusted anchor is a lie, and the peer is rejected.
 //
 // Anything else, such as a late answer to an earlier request, is dropped and
-// the request stays tracked, so its timeout moves the work along.
-func (d *Driver) handleUnmatchedAnchor(ctx context.Context, peerID string,
-	request AnchorRequest,
+// the request stays tracked, so its timeout moves the work along. An honest
+// reply holds only honest headers, so it never contradicts an honest anchor.
+func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
+	peerID string, request AnchorRequest,
 	headers []*wire.BlockHeader) []DriverEffect {
 
 	var effects []DriverEffect
 
 	reply := d.replyAgainstStore(ctx, headers)
-	switch {
-	case reply.forks:
+	if reply.forks {
 		d.session.FinishAnchor(peerID)
 
 		log.Infof("headersync anchor_fork peer=%s start_height=%d "+
@@ -544,32 +544,101 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, peerID string,
 			TipHeight:  reply.tipHeight,
 		})...)
 
-	case reply.connects && reply.prevHeight < request.StartHeight &&
-		disputesStart(headers, reply.prevHeight, request):
+		return effects
+	}
 
-		d.session.FinishAnchor(peerID)
+	anchor, ok := d.contradictedAnchor(ctx, headers, reply)
+	if !ok {
+		return effects
+	}
 
-		log.Warnf("headersync anchor_unknown_start peer=%s "+
-			"start_height=%d start_hash=%s reply_from=%d",
-			peerID, request.StartHeight, request.StartHash,
-			reply.prevHeight)
+	d.session.FinishAnchor(peerID)
+	if anchor.Trusted {
+		effects = append(effects, d.rejectAnchor(
+			ctx, view, peerID, request, fmt.Sprintf(
+				"contradicts trusted anchor height=%d",
+				anchor.Height,
+			),
+		)...)
 
-		// The span to discover again starts below the rejected
-		// anchor, so planning starts over rather than replanning
-		// this request. Requests still in flight from the same
-		// anchor land here too, and the last one to finish moves
-		// sync along.
-		d.rejectUntrustedAnchor(
-			ctx, "anchor_rejected_unknown_start",
-			request.StartHeight, request.StartHash,
-			d.cfg.RequestTimeout(),
-		)
-		if !d.session.HasActiveWork() {
-			effects = append(effects, then(Continue{}))
-		}
+		return effects
+	}
+
+	log.Warnf("headersync anchor_unknown peer=%s start_height=%d "+
+		"anchor_height=%d anchor_hash=%s reply_from=%d", peerID,
+		request.StartHeight, anchor.Height, anchor.Hash,
+		reply.prevHeight)
+
+	// The span to discover again starts below the rejected anchor, so
+	// planning starts over rather than replanning this request. Requests
+	// still in flight from the same anchors land here too, and the last
+	// one to finish moves sync along.
+	d.rejectAnchorsFrom(ctx, "anchor_rejected_unknown", anchor)
+	if !d.session.HasActiveWork() {
+		effects = append(effects, then(Continue{}))
 	}
 
 	return effects
+}
+
+// contradictedAnchor returns the lowest known anchor that headers, placed by
+// reply, hold a different header than at its height.
+func (d *Driver) contradictedAnchor(ctx context.Context,
+	headers []*wire.BlockHeader, reply storeRelation) (Anchor, bool) {
+
+	if !reply.connects {
+		return Anchor{}, false
+	}
+	anchors, err := d.runtime.manager.Anchors(ctx)
+	if err != nil {
+		return Anchor{}, false
+	}
+	byHeight := make(map[uint32]Anchor, len(anchors))
+	for _, anchor := range anchors {
+		if !anchor.Rejected {
+			byHeight[anchor.Height] = anchor
+		}
+	}
+
+	height := reply.prevHeight
+	for _, header := range headers {
+		height++
+		if header == nil {
+			return Anchor{}, false
+		}
+		anchor, ok := byHeight[height]
+		if ok && anchor.Hash != header.BlockHash() {
+			return anchor, true
+		}
+	}
+
+	return Anchor{}, false
+}
+
+// rejectAnchorsFrom rejects the untrusted anchor and every untrusted anchor
+// above it. Discovery always continues from the highest anchor, so each one
+// above was discovered by building on it.
+func (d *Driver) rejectAnchorsFrom(ctx context.Context, tag string,
+	from Anchor) {
+
+	anchors, err := d.runtime.manager.Anchors(ctx)
+	if err != nil {
+		log.Warnf("headersync unable to read anchors to reject: %v",
+			err)
+
+		return
+	}
+	for _, anchor := range anchors {
+		if anchor.Height < from.Height || anchor.Trusted ||
+			anchor.Rejected {
+
+			continue
+		}
+		d.rejectUntrustedAnchor(
+			ctx, tag, anchor.Height, anchor.Hash,
+			d.cfg.RequestTimeout(),
+		)
+	}
 }
 
 // storeRelation is where a headers reply lands against the stored chain.
@@ -635,19 +704,6 @@ func (d *Driver) replyAgainstStore(ctx context.Context,
 	}
 
 	return rel
-}
-
-// disputesStart reports whether headers, whose first parent is at prevHeight,
-// carry a header at the request's start height that is not its start hash.
-func disputesStart(headers []*wire.BlockHeader, prevHeight uint32,
-	request AnchorRequest) bool {
-
-	index := int(request.StartHeight - prevHeight - 1)
-	if index < 0 || index >= len(headers) || headers[index] == nil {
-		return false
-	}
-
-	return headers[index].BlockHash() != request.StartHash
 }
 
 // knownHeight returns the height of a stored header or of a known anchor that

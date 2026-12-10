@@ -408,30 +408,30 @@ func (d *Driver) rejectUntrustedAnchor(ctx context.Context, tag string,
 }
 
 // handleUnmatchedRange handles a reply to a range request that does not start
-// at the range's start hash. Range requests carry the same locator as
-// discovery requests, so a peer that does not have the start answers from an
-// older block it does have. When that reply leaves our stored chain, or
-// carries a different header at the start height, the peer cannot serve the
-// range. The lease is released and the range failed now, rather than when
-// the request times out and quarantines the peer. As with a contradicted stop
-// anchor, the peer is blocked for the cooldown rather than punished, and an
-// untrusted start anchor is rejected. A peer that disputes a trusted start is
-// rejected instead. Any other unmatched reply is dropped and the request
-// stays tracked.
+// at the range's start hash, and reads it as handleUnmatchedAnchor does. A
+// reply that leaves our stored chain, or contradicts a known anchor, means
+// the peer cannot serve the range, so the range fails and its lease is
+// released now rather than when the request times out and quarantines the
+// peer. A fork sends the peer to the serial path. A contradicted untrusted
+// anchor is rejected with the anchors above it, and as with a contradicted
+// stop anchor the peer is blocked for the cooldown rather than punished. A
+// peer that contradicts a trusted anchor is rejected. Any other unmatched
+// reply is dropped and the request stays tracked.
 func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
 	request RangeRequest, headers []*wire.BlockHeader) []DriverEffect {
 
 	var effects []DriverEffect
 
 	assignment := request.Assignment
-	anchor := AnchorRequest{
-		StartHeight: assignment.StartHeight,
-		StartHash:   assignment.StartHash,
-	}
 	reply := d.replyAgainstStore(ctx, headers)
-	disputed := reply.connects && reply.prevHeight < anchor.StartHeight &&
-		disputesStart(headers, reply.prevHeight, anchor)
-	if !reply.forks && !disputed {
+	var (
+		anchor       Anchor
+		contradicted bool
+	)
+	if !reply.forks {
+		anchor, contradicted = d.contradictedAnchor(ctx, headers, reply)
+	}
+	if !reply.forks && !contradicted {
 		log.Debugf("headersync unmatched_range_reply peer=%s", peerID)
 
 		return effects
@@ -439,29 +439,13 @@ func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
 
 	d.session.FinishRange(peerID)
 
-	log.Warnf("headersync range_start_unknown peer=%s range_id=%d "+
-		"start_height=%d start_hash=%s reply_from=%d fork=%v",
+	log.Warnf("headersync range_unservable peer=%s range_id=%d "+
+		"start_height=%d reply_from=%d fork=%v anchor_height=%d",
 		peerID, assignment.RangeID, assignment.StartHeight,
-		assignment.StartHash, reply.prevHeight, reply.forks)
+		reply.prevHeight, reply.forks, anchor.Height)
 
-	rejected := !disputed
-	if disputed {
-		rejected = d.rejectUntrustedAnchor(
-			ctx, "anchor_rejected_unknown_range_start",
-			assignment.StartHeight, assignment.StartHash,
-			d.cfg.RequestTimeout(),
-		)
-	}
-	if rejected {
-		effects = append(effects, d.setPeerState(
-			ctx, peerID, PeerBlocked,
-		)...)
-	} else {
-		effects = append(effects, d.rejectRangePeer(
-			ctx, peerID, assignment.RangeID,
-		)...)
-	}
-
+	// Fail the range before any rejection, which would revoke the lease
+	// this completion names.
 	var err error
 	if peerActor, ok := d.runtime.Peer(peerID); ok {
 		_, err = peerActor.CompleteRange(
@@ -478,6 +462,29 @@ func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
 		log.Warnf("headersync failed to fail range_id=%d peer=%s: %v",
 			assignment.RangeID, peerID, err)
 		effects = append(effects, ScheduleCommitRetry{})
+	}
+
+	switch {
+	case reply.forks:
+		effects = append(effects, d.startSerialSync(BeginSync{
+			BestPeerID: peerID,
+			TipHeight:  reply.tipHeight,
+		})...)
+
+		return effects
+
+	case anchor.Trusted:
+		effects = append(effects, d.rejectRangePeer(
+			ctx, peerID, assignment.RangeID,
+		)...)
+
+	default:
+		d.rejectAnchorsFrom(
+			ctx, "anchor_rejected_unknown_range", anchor,
+		)
+		effects = append(effects, d.setPeerState(
+			ctx, peerID, PeerBlocked,
+		)...)
 	}
 
 	effects = append(effects, then(Continue{}))
