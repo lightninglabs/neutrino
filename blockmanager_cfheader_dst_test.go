@@ -649,7 +649,7 @@ func newCFHeaderTestManager(t *testing.T, blocks headerfs.BlockHeaderStore,
 		},
 	})
 	require.NoError(t, err)
-	collectInbox(bm)
+	collectInbox(t, bm)
 	t.Cleanup(func() { _ = bm.Stop() })
 
 	return bm
