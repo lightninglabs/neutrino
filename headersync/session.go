@@ -308,19 +308,20 @@ func (s *Session) AnchorActive(peerID string) bool {
 	return ok
 }
 
-// DropAnchorsFrom stops and removes every in-flight discovery request that
-// starts at the given hash, and returns how many it removed. It is used once
-// that hash is no longer on our chain, since no reply to those requests can
-// match any more.
-func (s *Session) DropAnchorsFrom(startHash Hash) int {
+// DropAnchorsAbove stops every in-flight discovery request that starts above
+// height and marks it stale until staleUntil, and returns how many it
+// dropped. It is used once the chain above height was replaced: the anchors
+// those requests start from are gone, so no reply to them can match, and a
+// late answer is absorbed instead of being read against the new tip.
+func (s *Session) DropAnchorsAbove(height uint32, staleUntil time.Time) int {
 	var dropped int
 	for peerID, request := range s.anchorRequests {
-		if request.StartHash != startHash {
+		if request.StartHeight <= height {
 			continue
 		}
 
-		stopTimer(request.Timer)
-		delete(s.anchorRequests, peerID)
+		s.FinishAnchor(peerID)
+		s.MarkStale(peerID, staleAnchor(peerID, request, staleUntil))
 		dropped++
 	}
 

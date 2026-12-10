@@ -5,6 +5,8 @@ import (
 
 	"testing"
 
+	"github.com/lightninglabs/neutrino/headerfs"
+	"github.com/lightninglabs/neutrino/headerlist"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,6 +35,77 @@ func withController(d *Driver) *Driver {
 	d.cfg.RequestTimeout = func() time.Duration { return time.Minute }
 
 	return d
+}
+
+// TestReorgDropsAnchorsAboveFork checks that a winning reorg drops the
+// anchors discovered on the branch it replaced, even when the new tip is
+// higher than the old one, and leaves the discovery request from such an
+// anchor stale. Before, the anchor at orphan 6 outlived a reorg from orphan 4
+// to honest 5. An honest answer to the request from it starts at the fork and
+// lies at or below the new tip, so it was dropped, and the request timed out
+// on the honest peer.
+func TestReorgDropsAnchorsAboveFork(t *testing.T) {
+	t.Parallel()
+
+	sc := vectorScenario{
+		ForkOrphan: 3,
+		ForkBogus:  5,
+		Store:      vectorBlock{Branch: "orphan", Height: 4},
+		Anchors:    []vectorAnchor{{Branch: "orphan", Height: 6}},
+	}
+	chains := newVectorChains(sc.ForkOrphan, sc.ForkBogus)
+	d := withController(newVectorDriver(t, sc, chains))
+
+	block := func(branch string, height uint32) headerlist.Node {
+		return headerlist.Node{
+			Header: *chains.header(t, vectorBlock{
+				Branch: branch, Height: height,
+			}),
+			Height: int32(height),
+		}
+	}
+
+	// One request starts at the orphaned anchor, one at the old tip, and
+	// one below the fork, which the reorg does not touch.
+	orphan6 := block("orphan", 6)
+	orphan4 := block("orphan", 4)
+	d.session.TrackAnchor("a", AnchorRequest{
+		StartHeight: 6, StartHash: orphan6.Header.BlockHash(),
+		StopHeight: 8,
+	})
+	d.session.TrackAnchor("b", AnchorRequest{
+		StartHeight: 4, StartHash: orphan4.Header.BlockHash(),
+		StopHeight: 6,
+	})
+	d.session.TrackAnchor("c", AnchorRequest{StartHeight: 2})
+
+	d.handleReorgCommitted(t.Context(), ReorgCommitted{
+		PeerID: "a",
+		Reorg: SerialReorg{
+			ExpectedTip: headerfs.BlockStamp{
+				Height: 4, Hash: orphan4.Header.BlockHash(),
+			},
+			Fork: block("honest", 3),
+		},
+		Nodes: []headerlist.Node{
+			block("honest", 4), block("honest", 5),
+		},
+	})
+
+	// The orphaned anchor is gone, and the FSM's tip is the new one.
+	anchors := anchorsByHeight(t, d)
+	require.NotContains(t, anchors, uint32(6))
+	honest5 := chains.header(t, vectorBlock{Branch: "honest", Height: 5})
+	require.Equal(t, honest5.BlockHash(), anchors[5].Hash)
+
+	// The requests above the fork are stale, so their late answers are
+	// absorbed, and the one below it is untouched.
+	for _, peer := range []string{"a", "b"} {
+		require.False(t, d.session.AnchorActive(peer), peer)
+		_, ok := d.session.PopStale(peer)
+		require.True(t, ok, peer)
+	}
+	require.True(t, d.session.AnchorActive("c"))
 }
 
 // TestRejectAnchorAndAbove checks that rejecting a contradicted anchor also

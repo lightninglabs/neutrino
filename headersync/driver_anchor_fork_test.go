@@ -3,6 +3,7 @@ package headersync
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/chaincfg/v2"
@@ -167,20 +168,27 @@ func TestAnchorForkReplyIsJudged(t *testing.T) {
 	require.False(t, f.driver.runtime.manager.TrustsTipPeer("a"))
 }
 
-// TestSessionDropAnchorsFrom checks that only the requests that start at the
-// given hash are dropped.
-func TestSessionDropAnchorsFrom(t *testing.T) {
+// TestSessionDropAnchorsAbove checks that only the requests that start above
+// the given height are dropped, and that each is left stale so its late reply
+// is absorbed.
+func TestSessionDropAnchorsAbove(t *testing.T) {
 	t.Parallel()
 
 	session := NewSession()
-	session.TrackAnchor("a", AnchorRequest{StartHash: testHash(1)})
-	session.TrackAnchor("b", AnchorRequest{StartHash: testHash(1)})
-	session.TrackAnchor("c", AnchorRequest{StartHash: testHash(2)})
+	session.TrackAnchor("a", AnchorRequest{StartHeight: 5})
+	session.TrackAnchor("b", AnchorRequest{StartHeight: 4})
+	session.TrackAnchor("c", AnchorRequest{StartHeight: 3})
 
-	require.Equal(t, 2, session.DropAnchorsFrom(testHash(1)))
+	require.Equal(t, 2, session.DropAnchorsAbove(3, time.Now()))
 	require.False(t, session.AnchorActive("a"))
 	require.False(t, session.AnchorActive("b"))
 	require.True(t, session.AnchorActive("c"))
+
+	stale, ok := session.PopStale("a")
+	require.True(t, ok)
+	require.EqualValues(t, 5, stale.Assignment.StartHeight)
+	_, ok = session.PopStale("c")
+	require.False(t, ok)
 }
 
 // TestUnmatchedAnchorReplyStillDropped checks that an unmatched reply that is

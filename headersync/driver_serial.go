@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -782,16 +783,24 @@ func (d *Driver) handleReorgCommitted(ctx context.Context,
 		PeerID: peerID, UnlessGone: true,
 	})
 
-	// Discovery requests that started at the tip we just left can no
-	// longer be answered: no reply to them starts at a header of our
-	// chain. Drop them, so they don't time out and cost honest peers
-	// their connection. Ranges below the new tip go stale when it
-	// advances.
-	dropped := d.session.DropAnchorsFrom(event.Reorg.ExpectedTip.Hash)
+	// Everything above the fork came from the branch we just left: the
+	// tip, the anchors discovered on top of it, and the discovery
+	// requests that start from them. Rewind the FSM to the fork first,
+	// which drops those anchors whatever the new tip's height, so no
+	// later reply is judged against them. The requests can no longer be
+	// answered, since no reply to them starts at a header of our chain,
+	// so they are marked stale and a late answer is absorbed rather than
+	// timing out and costing an honest peer its connection. Ranges below
+	// the new tip go stale when it advances.
+	fork := event.Reorg.Fork
+	forkHeight := uint32(fork.Height)
+	d.advanceTip(ctx, forkHeight, fork.Header.BlockHash())
+	dropped := d.session.DropAnchorsAbove(
+		forkHeight, time.Now().Add(d.cfg.RequestTimeout()),
+	)
 	if dropped > 0 {
-		log.Debugf("headersync dropped %d discovery requests from "+
-			"the replaced tip %s", dropped,
-			event.Reorg.ExpectedTip.Hash)
+		log.Debugf("headersync dropped %d discovery requests above "+
+			"the fork at height %d", dropped, forkHeight)
 	}
 
 	d.tip.Reset(event.Reorg.Fork)
