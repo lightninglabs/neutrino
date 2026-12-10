@@ -93,3 +93,127 @@ func TestWorkManagerOnlyPeerNotFoundKeepsCooldown(t *testing.T) {
 		requireQueryDone(t, result)
 	})
 }
+
+// newOwnedWorkDispatcher returns a dispatcher over the given workers, for
+// tests that call dispatchOwnedWork directly.
+func newOwnedWorkDispatcher(workers map[string]*activeWorker) *dispatcher {
+	ranking := &mockPeerRanking{}
+	ranking.setLess(func(i, j string) bool {
+		return i < j
+	})
+
+	d := newDispatcher(&peerWorkManager{
+		cfg:  &Config{Ranking: ranking},
+		quit: make(chan struct{}),
+	}, nil)
+	d.workers = workers
+
+	return d
+}
+
+// newOwnedWorkWorker returns a worker for the given peer whose mock accepts
+// one job without a reader.
+func newOwnedWorkWorker(addr string) (*activeWorker, *mockWorker) {
+	peer := &mockPeer{addr: addr, quit: make(chan struct{})}
+	mock := &mockWorker{peer: peer, nextJob: make(chan *queryJob, 1)}
+
+	return &activeWorker{w: mock, peer: peer}, mock
+}
+
+// TestDispatchOwnedWorkRunsHardCooldownPeer checks that an idle peer in hard
+// cooldown is sent the work it owns. It only owns work that was given to it
+// as a last resort, since what it had queued went back to the global queue
+// when the cooldown began.
+func TestDispatchOwnedWorkRunsHardCooldownPeer(t *testing.T) {
+	t.Parallel()
+
+	worker, mock := newOwnedWorkWorker("a")
+	worker.hardCooldown = time.Now().Add(time.Minute)
+	job := &queryJob{index: 1, timeout: minQueryTimeout}
+	worker.localWork = []*queryJob{job}
+
+	d := newOwnedWorkDispatcher(map[string]*activeWorker{"a": worker})
+
+	require.True(t, d.dispatchOwnedWork())
+	require.Same(t, job, <-mock.nextJob)
+	require.Same(t, job, worker.activeJob)
+	require.Empty(t, worker.localWork)
+}
+
+// TestDispatchOwnedWorkStrictCooldownPeerWaits checks that a peer in strict
+// cooldown is not sent work, not even work it owns.
+func TestDispatchOwnedWorkStrictCooldownPeerWaits(t *testing.T) {
+	t.Parallel()
+
+	worker, mock := newOwnedWorkWorker("a")
+	until := time.Now().Add(time.Minute)
+	worker.hardCooldown, worker.strictCooldown = until, until
+	worker.localWork = []*queryJob{{index: 1, timeout: minQueryTimeout}}
+
+	d := newOwnedWorkDispatcher(map[string]*activeWorker{"a": worker})
+
+	require.False(t, d.dispatchOwnedWork())
+	require.Empty(t, mock.nextJob)
+	require.Nil(t, worker.activeJob)
+	require.Len(t, worker.localWork, 1)
+}
+
+// TestDispatchOwnedWorkHardCooldownPeerDoesNotSteal checks that an idle peer
+// in hard cooldown that owns nothing does not take work from another peer's
+// queue.
+func TestDispatchOwnedWorkHardCooldownPeerDoesNotSteal(t *testing.T) {
+	t.Parallel()
+
+	cooled, cooledMock := newOwnedWorkWorker("a")
+	cooled.hardCooldown = time.Now().Add(time.Minute)
+
+	donor, _ := newOwnedWorkWorker("b")
+	donor.activeJob = &queryJob{index: 1, timeout: minQueryTimeout}
+	donor.localWork = []*queryJob{
+		{index: 2, timeout: minQueryTimeout},
+		{index: 3, timeout: minQueryTimeout},
+		{index: 4, timeout: minQueryTimeout},
+	}
+
+	d := newOwnedWorkDispatcher(map[string]*activeWorker{
+		"a": cooled, "b": donor,
+	})
+
+	require.False(t, d.dispatchOwnedWork())
+	require.Empty(t, cooledMock.nextJob)
+	require.Empty(t, cooled.localWork)
+	require.Len(t, donor.localWork, 3)
+}
+
+// TestWorkManagerOnlyPeerRunsQueuedWorkAfterTimeout checks that when the only
+// peer times out with more jobs waiting, it gets the retry and the waiting
+// jobs as a last resort, and runs each of them once.
+func TestWorkManagerOnlyPeerRunsQueuedWorkAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wm, workers := startWorkManager(t, 1, nil, nil)
+		defer func() { require.NoError(t, wm.Stop()) }()
+		w := workers[0]
+
+		const numJobs = 4
+		start := time.Now()
+		result := wm.Query([]*Request{{}, {}, {}, {}})
+
+		// The first job times out while the others wait behind it.
+		first := recvJob(t, w, result)
+		sendResult(t, w, first, ErrQueryTimeout)
+
+		// The peer runs the retry and every other job exactly once.
+		seen := make(map[uint64]int)
+		for range numJobs {
+			job := recvJob(t, w, result)
+			seen[job.index]++
+			sendResult(t, w, job, nil)
+		}
+		requireQueryDone(t, result)
+		requireNoJob(t, w)
+
+		require.Len(t, seen, numJobs)
+		require.Equal(t, 1, seen[first.index])
+		require.Less(t, time.Since(start), failedPeerCooldown)
+	})
+}
