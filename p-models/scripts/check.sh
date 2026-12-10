@@ -122,6 +122,24 @@ for testcase in tcFilterTipAnyReply tcFilterTipNoHold \
         "NeutrinoFilterTipModels.dll" "$testcase"
 done
 
+run_model "fork select tcForkFixed" \
+    "${PROJECT_DIR}/neutrinoforkselect/infra.pproj" \
+    "NeutrinoForkSelectModels.dll" "tcForkFixed"
+
+for testcase in tcForkMasterOrphan tcForkFullLocatorOrphan tcForkMasterBogus \
+    tcForkNoAnchorLocator; do
+
+    run_model_expect_bug "stalled at stored tip" \
+        "fork select ${testcase}" \
+        "${PROJECT_DIR}/neutrinoforkselect/infra.pproj" \
+        "NeutrinoForkSelectModels.dll" "$testcase"
+done
+
+run_model_expect_bug "rejected honest anchor" \
+    "fork select tcForkNoDisputeCheck" \
+    "${PROJECT_DIR}/neutrinoforkselect/infra.pproj" \
+    "NeutrinoForkSelectModels.dll" "tcForkNoDisputeCheck"
+
 run_model \
     "header sync exploration" \
     "${PROJECT_DIR}/neutrinoheadersync/infra.pproj" \

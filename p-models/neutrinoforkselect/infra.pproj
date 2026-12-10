@@ -1,0 +1,8 @@
+<Project>
+<ProjectName>NeutrinoForkSelectModels</ProjectName>
+<InputFiles>
+<PFile>src/fork_select.p</PFile>
+<PFile>test/fork_select_explore.p</PFile>
+</InputFiles>
+<OutputDir>PGenerated</OutputDir>
+</Project>
