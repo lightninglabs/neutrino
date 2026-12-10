@@ -144,6 +144,11 @@ type dstConfig struct {
 	faults dstFault
 	// order seeds the delivery order of same-instant callbacks.
 	order uint64
+
+	// lowCheckpoints adds checkpoints at heights 2 and 4 in a discovery
+	// mode. Production seeds every checkpoint as a trusted anchor, so this
+	// puts anchors below a fork, as on mainnet. Seeds never set it.
+	lowCheckpoints bool
 }
 
 // decodeDSTScript splits a seed into its swarm configuration and op bytes.
@@ -430,6 +435,16 @@ func (d *dstRun) params() chaincfg.Params {
 		params.Checkpoints = []chaincfg.Checkpoint{{
 			Height: dstChainHeight, Hash: &hash,
 		}}
+	}
+	if d.cfg.lowCheckpoints {
+		for _, height := range []int{2, 4} {
+			hash := honest[height].BlockHash()
+			params.Checkpoints = append(params.Checkpoints,
+				chaincfg.Checkpoint{
+					Height: int32(height), Hash: &hash,
+				},
+			)
+		}
 	}
 	return params
 }
@@ -1971,20 +1986,31 @@ func runAmbiguousCommit(t *testing.T, mode dstMode, store dstStoreMode) {
 // restart. The peers switch to the reorg branch while the block manager is
 // stopped, so the restart sees a stored tip they no longer serve, and the
 // node is behind them, which sends it through anchor discovery.
+//
+// The checkpointed variants put checkpoints below the fork. Those are trusted
+// anchors, and a locator that names them ahead of the stored chain gets an
+// answer from the last checkpoint, which never reaches the fork.
 func TestHeaderTransportOrphanedTip(t *testing.T) {
 	for _, mode := range []dstMode{
 		dstModeFrontier1, dstModeFrontier2,
 	} {
-		t.Run(mode.String(), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				runOrphanedTip(t, mode)
+		for _, low := range []bool{false, true} {
+			name := mode.String()
+			if low {
+				name += "_checkpointed"
+			}
+			cfg := dstConfig{mode: mode, lowCheckpoints: low}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					runOrphanedTip(t, cfg)
+				})
 			})
-		})
+		}
 	}
 }
 
-func runOrphanedTip(t *testing.T, mode dstMode) {
-	d := newDSTRun(t, dstConfig{mode: mode})
+func runOrphanedTip(t *testing.T, cfg dstConfig) {
+	d := newDSTRun(t, cfg)
 	d.heal()
 	require.NoError(t, d.quiescent(), d.describe())
 
@@ -1993,7 +2019,9 @@ func runOrphanedTip(t *testing.T, mode dstMode) {
 	require.NoError(t, d.bm.Stop())
 	synctest.Wait()
 	fixture := dstChains()
-	d.inv.orphaned = d.transport.chain
+	_, storedTip, err := d.store.ChainTip()
+	require.NoError(t, err)
+	d.inv.orphaned = d.transport.chain[:storedTip+1]
 	d.transport.chain = fixture.reorg
 	d.transport.best = uint32(len(fixture.reorg) - 1)
 	d.target = d.transport.best

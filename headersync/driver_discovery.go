@@ -146,20 +146,31 @@ func (d *Driver) discoverFrom(ctx context.Context, span AnchorRequest,
 // start.
 const maxLocatorAnchors = 8
 
-// anchorLocator returns the hashes of the newest confirmed anchors below
-// height, newest first. A discovery request names them after its start hash,
+// anchorLocator returns the hashes of the newest confirmed anchors between the
+// tip and height, newest first. A request names them after its start hash,
 // so a peer that does not have the start answers from the nearest anchor it
 // does have. Its reply then reaches the start height and shows which header
 // the peer has there.
+//
+// Anchors at or below the tip, such as the checkpoints every node seeds, are
+// left to the stored chain's locator. Named first, they would draw an answer
+// from the last checkpoint to a node whose tip is orphaned, and a reply from
+// there never reaches the fork.
 func (d *Driver) anchorLocator(ctx context.Context, height uint32) []Hash {
 	anchors, err := d.runtime.manager.Anchors(ctx)
 	if err != nil {
 		return nil
 	}
 
+	var tipHeight uint32
+	if tip := d.tip.Tip(); tip != nil {
+		tipHeight = uint32(tip.Height)
+	}
+
 	var below []Anchor
 	for _, anchor := range anchors {
-		if anchor.Height < height && !anchor.Rejected {
+		if anchor.Height > tipHeight && anchor.Height < height &&
+			!anchor.Rejected {
 			below = append(below, anchor)
 		}
 	}
