@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/btcsuite/btcd/wire/v2"
 )
@@ -452,7 +453,7 @@ func (d *Driver) conflictAnchor(ctx context.Context, view View, peerID string,
 		peerID, request.StartHeight, request.StopHeight,
 		anchor.Height, anchor.Hash)
 
-	rejected := d.rejectUntrustedAnchor(
+	rejected := d.rejectAnchorAndAbove(
 		ctx, "anchor_rejected_by_conflict", anchor.Height, anchor.Hash,
 		d.cfg.RequestTimeout(),
 	)
@@ -573,7 +574,10 @@ func (d *Driver) handleUnmatchedAnchor(ctx context.Context, view View,
 	// planning starts over rather than replanning this request. Requests
 	// still in flight from the same anchors land here too, and the last
 	// one to finish moves sync along.
-	d.rejectAnchorsFrom(ctx, "anchor_rejected_unknown", anchor)
+	d.rejectAnchorsFrom(
+		ctx, "anchor_rejected_unknown", anchor.Height,
+		d.cfg.RequestTimeout(),
+	)
 	if !d.session.HasActiveWork() {
 		effects = append(effects, then(Continue{}))
 	}
@@ -639,11 +643,12 @@ func (d *Driver) contradictedAnchor(ctx context.Context,
 	return Anchor{}, false
 }
 
-// rejectAnchorsFrom rejects the untrusted anchor and every untrusted anchor
-// above it. Discovery always continues from the highest anchor, so each one
-// above was discovered by building on it.
+// rejectAnchorsFrom rejects every untrusted anchor at or above height.
+// Discovery always continues from the highest anchor, so each anchor above a
+// rejected one was discovered by building on it, and no honest reply can reach
+// it while the rejected one is gone.
 func (d *Driver) rejectAnchorsFrom(ctx context.Context, tag string,
-	from Anchor) {
+	height uint32, timeout time.Duration) {
 
 	anchors, err := d.runtime.manager.Anchors(ctx)
 	if err != nil {
@@ -653,14 +658,13 @@ func (d *Driver) rejectAnchorsFrom(ctx context.Context, tag string,
 		return
 	}
 	for _, anchor := range anchors {
-		if anchor.Height < from.Height || anchor.Trusted ||
+		if anchor.Height < height || anchor.Trusted ||
 			anchor.Rejected {
 
 			continue
 		}
 		d.rejectUntrustedAnchor(
-			ctx, tag, anchor.Height, anchor.Hash,
-			d.cfg.RequestTimeout(),
+			ctx, tag, anchor.Height, anchor.Hash, timeout,
 		)
 	}
 }

@@ -293,7 +293,7 @@ func (d *Driver) handleRangeReply(ctx context.Context, event rangeReply,
 	if !complete.Accepted || !valid {
 		switch {
 		case contradicted:
-			d.rejectUntrustedAnchor(
+			d.rejectAnchorAndAbove(
 				ctx, "anchor_rejected_by_replies",
 				rng.StopHeight, rng.StopHash,
 				event.anchorTimeout,
@@ -407,6 +407,23 @@ func (d *Driver) rejectUntrustedAnchor(ctx context.Context, tag string,
 	return true
 }
 
+// rejectAnchorAndAbove rejects the untrusted anchor at height when it still
+// carries hash, then every untrusted anchor above it. Discovery builds each
+// anchor on the one below, so once one is gone no honest reply can reach those
+// above it, and requests from them would time out on honest peers. It reports
+// what rejectUntrustedAnchor reports for the first anchor, and leaves the
+// anchors above alone when that one was trusted, replaced or unknown.
+func (d *Driver) rejectAnchorAndAbove(ctx context.Context, tag string,
+	height uint32, hash Hash, timeout time.Duration) bool {
+
+	if !d.rejectUntrustedAnchor(ctx, tag, height, hash, timeout) {
+		return false
+	}
+	d.rejectAnchorsFrom(ctx, tag, height+1, timeout)
+
+	return true
+}
+
 // handleUnmatchedRange handles a reply to a range request that does not start
 // at the range's start hash, and reads it as handleUnmatchedAnchor does. A
 // reply that leaves our stored chain, or contradicts a known anchor, means
@@ -478,7 +495,8 @@ func (d *Driver) handleUnmatchedRange(ctx context.Context, peerID string,
 
 	default:
 		d.rejectAnchorsFrom(
-			ctx, "anchor_rejected_unknown_range", anchor,
+			ctx, "anchor_rejected_unknown_range", anchor.Height,
+			d.cfg.RequestTimeout(),
 		)
 		effects = append(effects, d.setPeerState(
 			ctx, peerID, PeerBlocked,
