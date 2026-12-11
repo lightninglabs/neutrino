@@ -5,6 +5,7 @@ import (
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightninglabs/neutrino/chainstore"
 	"github.com/lightninglabs/neutrino/headerlist"
 	"github.com/stretchr/testify/require"
 )
@@ -160,4 +161,43 @@ func TestTipHeadersIgnoresForeignPeerWhileSyncing(t *testing.T) {
 	}, View{})
 	require.NoError(t, err)
 	require.Empty(t, effects)
+}
+
+// TestCheckpointFailuresDisconnectOffChain checks that a peer whose headers
+// failed a checkpoint is disconnected as one on a chain we'll never accept,
+// and that a peer whose branch only had less work isn't.
+func TestCheckpointFailuresDisconnectOffChain(t *testing.T) {
+	t.Parallel()
+
+	chain := serialHeaderChain(3)
+	offChain := DisconnectTipPeer{PeerID: "peer", OffChain: true}
+	plain := DisconnectTipPeer{PeerID: "peer"}
+
+	process := func(event DriverEvent) []DriverEffect {
+		driver := newSerialTestDriver(chain)
+		effects, err := driver.ProcessEvent(t.Context(), event, View{})
+		require.NoError(t, err)
+
+		return effects
+	}
+
+	effects := process(CheckpointRolledBack{
+		PeerID: "peer",
+		Node:   headerlist.Node{Header: *chain[0], Height: 0},
+	})
+	require.Contains(t, effects, DriverEffect(offChain))
+
+	effects = process(ReorgCommitted{
+		PeerID:   "peer",
+		Mismatch: 2,
+		Verdict:  chainstore.ReorgEqualWork,
+	})
+	require.Contains(t, effects, DriverEffect(offChain))
+
+	effects = process(ReorgCommitted{
+		PeerID:  "peer",
+		Verdict: chainstore.ReorgLessWork,
+	})
+	require.Contains(t, effects, DriverEffect(plain))
+	require.NotContains(t, effects, DriverEffect(offChain))
 }

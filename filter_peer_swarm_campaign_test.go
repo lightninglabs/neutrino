@@ -94,6 +94,12 @@ var cfhRegressionSeeds = []string{
 	// the byzantine peer agreeing with the store ties the honest peer that
 	// answers. A tie must not ban the honest peer.
 	"c439d0a5f3683cbd7a2a51a59a40a3e36e8a46b09412c1a246ea380c",
+
+	// Every honest peer leaves during a checkpoint round and comes back
+	// after the next uncheckpointed round noted who to ask, once the
+	// earlier round's peers stopped counting. The byzantine peer that was
+	// up answered alone with a quorum of one and wrote its forged tip.
+	"e25f2ae731300202ff586367593238e8",
 }
 
 // cfhSeeds returns the corpus plus every regression seed.

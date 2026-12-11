@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2/gcs"
@@ -73,6 +74,54 @@ type cfHeaderSync struct {
 	// next. Only the filter sync goroutine touches them.
 	lastRound   []cfHeaderPeer
 	lastRoundAt time.Time
+
+	// offChain holds the peers the block handler disconnected for headers
+	// that fork below a checkpoint. It's shared with the block handler.
+	offChain offChainPeers
+}
+
+// offChainPeers records the peers whose headers forked below a checkpoint
+// we've synchronized past. Such a peer is on a chain we'll never accept, so it
+// can't answer for any block on ours, and its departure or silence says
+// nothing about our filter headers. The block handler marks a peer when it
+// disconnects it, and the filter sync goroutine reads the marks.
+type offChainPeers struct {
+	mu    sync.Mutex
+	until map[string]time.Time
+}
+
+// mark records that the peer at addr was found on a chain the checkpoints
+// rule out at now. The mark lasts as long as a departure counts toward the
+// quorum, and a peer that comes back on the same chain is marked again when
+// it's disconnected again.
+func (o *offChainPeers) mark(addr string, now time.Time) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if o.until == nil {
+		o.until = make(map[string]time.Time)
+	}
+	o.until[addr] = now.Add(cfHeaderQuorumHold)
+}
+
+// live returns the addresses whose marks haven't expired at now, and drops
+// the expired ones. A round filters every list it counts from this one
+// snapshot, so a mark that lands mid-count can't apply to one list and not
+// another.
+func (o *offChainPeers) live(now time.Time) map[string]struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	live := make(map[string]struct{}, len(o.until))
+	for addr, until := range o.until {
+		if !now.Before(until) {
+			delete(o.until, addr)
+			continue
+		}
+		live[addr] = struct{}{}
+	}
+
+	return live
 }
 
 // filterSyncLoop runs regular filter header sync. It must be run as a
@@ -1571,6 +1620,14 @@ type cfHeaderPeer struct {
 func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 	answered map[string]struct{}, now time.Time) int {
 
+	// A peer on a chain the checkpoints rule out doesn't count unless it
+	// answered, whether it left, joined mid-round or left in an earlier
+	// round. Taking it out of both lists keeps it from counting as either,
+	// and a reply from it still counts, as any reply does.
+	offChain := c.offChain.live(now)
+	before = onChainPeers(before, offChain)
+	after = onChainPeers(after, offChain)
+
 	departed := c.departedPeers()
 	seen := make(map[cfHeaderPeer]struct{}, len(before)+len(after))
 	for _, peer := range before {
@@ -1591,6 +1648,12 @@ func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 		if departed[peer.addr].Before(until) {
 			departed[peer.addr] = until
 		}
+	}
+
+	// Drop the marked peers last, so a marked peer carried over from the
+	// last round doesn't count either.
+	for addr := range offChain {
+		delete(departed, addr)
 	}
 
 	need := cfHeaderQuorum(departed, before, after, answered, now)
@@ -1617,10 +1680,12 @@ func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 // for the same stop block or the next, until it answers, is asked again and
 // stays connected, or cfHeaderQuorumHold passes, so a round can't accept from
 // whoever is left what the peers that left would have outvoted. A connection
-// still up that never answered doesn't count, as an honest peer with the block
-// answers one of our tries, so a silent peer either doesn't have the block yet
-// or won't serve it, and neither should hold sync back. A peer that answered
-// always counts, even if it connected after we noted who to ask.
+// we asked that is still up and never answered doesn't count, as an honest
+// peer with the block answers one of our tries, so a silent peer either doesn't
+// have the block yet or won't serve it, and neither should hold sync back. A
+// connection that came up after we noted who to ask counts, since it was never
+// asked. A peer that answered always counts, even if it connected after we
+// noted who to ask. Each address counts once.
 func cfHeaderQuorum(departed map[string]time.Time, before,
 	after []cfHeaderPeer, answered map[string]struct{},
 	now time.Time) int {
@@ -1644,16 +1709,48 @@ func cfHeaderQuorum(departed map[string]time.Time, before,
 		departed[peer.addr] = now.Add(cfHeaderQuorumHold)
 	}
 
-	counted := len(answered)
+	counted := make(map[string]struct{}, len(answered)+len(after))
+	for addr := range answered {
+		counted[addr] = struct{}{}
+	}
 	for addr, until := range departed {
 		if !now.Before(until) {
 			delete(departed, addr)
 			continue
 		}
-		counted++
+		counted[addr] = struct{}{}
 	}
 
-	return counted/2 + 1
+	// A connection that came up after we noted who to ask was never asked,
+	// so its silence says nothing about whether it has the block. It
+	// counts, so the peers that happened to be up when the round started
+	// can't decide for the ones that just joined. Once it's asked in a
+	// later round, the rule for silent peers applies to it.
+	asked := make(map[string]struct{}, len(before))
+	for _, peer := range before {
+		asked[peer.addr] = struct{}{}
+	}
+	for _, peer := range after {
+		if _, ok := asked[peer.addr]; !ok {
+			counted[peer.addr] = struct{}{}
+		}
+	}
+
+	return len(counted)/2 + 1
+}
+
+// onChainPeers returns the peers whose addresses aren't in offChain.
+func onChainPeers(peers []cfHeaderPeer,
+	offChain map[string]struct{}) []cfHeaderPeer {
+
+	kept := make([]cfHeaderPeer, 0, len(peers))
+	for _, peer := range peers {
+		if _, ok := offChain[peer.addr]; !ok {
+			kept = append(kept, peer)
+		}
+	}
+
+	return kept
 }
 
 // departedPeers returns the peers that left during recent uncheckpointed

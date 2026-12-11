@@ -378,12 +378,12 @@ func TestSerialForkGuardKeepsCheckpointAtTip(t *testing.T) {
 	requireDisconnected(t, effects)
 }
 
-// requireDisconnected asserts that the driver disconnected the test peer, so
-// a guard that rejects the branch is what kept the checkpoint, rather than
-// the branch never being considered.
+// requireDisconnected asserts that the driver disconnected the test peer as
+// one on a chain the checkpoints rule out, so a guard that rejects the branch
+// is what kept the checkpoint, rather than the branch never being considered.
 func requireDisconnected(t *testing.T, effects []DriverEffect) {
 	t.Helper()
 
-	disconnect := DisconnectTipPeer{PeerID: checkpointPeer}
+	disconnect := DisconnectTipPeer{PeerID: checkpointPeer, OffChain: true}
 	require.Contains(t, effects, DriverEffect(disconnect))
 }
