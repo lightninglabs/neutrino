@@ -64,6 +64,85 @@ func (b *blockManager) armHeaderCooldownWake(until time.Time) {
 	})
 }
 
+// armHeaderTipProbe arms the tip probe while the tip is not current, unless
+// it is already armed. A probe that finds work in flight does nothing, and the
+// message it arrives in arms the next one.
+func (b *blockManager) armHeaderTipProbe() {
+	if b.headerTipProbeTimer != nil || b.BlockHeadersSynced() {
+		return
+	}
+
+	b.headerTipProbeID++
+	generation := b.headerTipProbeID
+	b.headerTipProbeTimer = time.AfterFunc(headerTipProbeInterval, func() {
+		b.post(&headerTipProbeMsg{generation: generation})
+	})
+}
+
+// cancelHeaderTipProbe stops a pending tip probe.
+func (b *blockManager) cancelHeaderTipProbe() {
+	if b.headerTipProbeTimer != nil {
+		b.headerTipProbeTimer.Stop()
+		b.headerTipProbeTimer = nil
+		b.headerTipProbeID++
+	}
+}
+
+// probeHeaderTip asks a connected peer for the headers past our tip when the
+// tip is not current and no header work is in flight. Header sync counts
+// itself done once the sync peer has nothing past our tip, and only a block
+// announcement or a new peer restarts it. A peer that is itself still syncing
+// announces no blocks, and the height it advertised at connect time falls
+// behind what it can serve, so without the probe the tip would stay where the
+// peer was when it last answered.
+func (b *blockManager) probeHeaderTip(peers *list.List) {
+	if b.BlockHeadersSynced() {
+		return
+	}
+	if b.headerSyncTimer != nil || b.pendingHeaderCommit != nil ||
+		b.headerCommitRetryTimer != nil ||
+		b.headerCooldownTimer != nil ||
+		b.headerSync.Driver().Activity().HasWork() {
+
+		return
+	}
+
+	// Ask the connected peer that advertises the most, whatever its
+	// height: the height may be stale. Nothing is in flight, so the sync
+	// peer can change here.
+	var (
+		peer *ServerPeer
+		best syncPeerCandidate
+	)
+	for e := peers.Front(); e != nil; e = e.Next() {
+		sp := e.Value.(*ServerPeer)
+		if peerDisconnected(sp) {
+			continue
+		}
+		candidate := newSyncPeerCandidate(sp)
+		if peer == nil || syncPeerOrdersBefore(candidate, best) {
+			peer, best = sp, candidate
+		}
+	}
+	if peer == nil {
+		return
+	}
+
+	tips := b.tipFeed.Snapshot()
+	log.Debugf("Header tip at height %d (%v) is not current and no "+
+		"header request is in flight, asking peer %s for headers "+
+		"past it", tips.BlockHeight, tips.BlockTime, peer.Addr())
+
+	// Starting a sync at our own height plans no ranges and discovers no
+	// anchors, so the driver takes the serial path: a getheaders request
+	// from our tip, followed up for as long as the peer has more.
+	b.handleDriverEvent(peers, headersync.BeginSync{
+		BestPeerID: peer.Addr(),
+		BestHeight: tips.BlockHeight,
+		TipHeight:  tips.BlockHeight,
+	}, peer)
+}
+
 // cancelHeaderCooldownWakeup stops a pending cooldown wakeup.
 func (b *blockManager) cancelHeaderCooldownWakeup() {
 	if b.headerCooldownTimer != nil {
@@ -146,7 +225,7 @@ func (b *blockManager) handleHeaderSyncTimeoutMsg(peers *list.List,
 	// The current deadline fired, so it is no longer armed, whatever
 	// happens below. Leaving the timer set would tell every check of
 	// headerSyncTimer that a serial request is still in flight, and the
-	// cooldown wake would then never start one.
+	// cooldown wake and the tip probe would then never start one.
 	b.headerSyncTimer = nil
 
 	if b.SyncPeer() != msg.peer {
@@ -212,6 +291,10 @@ func (b *blockManager) requestChainStoreSnapshot() {
 // already updated the durable and published state by the time we get here.
 func (b *blockManager) finishAsyncHeaderCommit(peers *list.List,
 	result chainstore.Result) {
+
+	// A commit can be the last thing in flight, so its outcome is checked
+	// for a tip left idle as every handled message is.
+	defer b.armHeaderTipProbe()
 
 	prepared := b.pendingHeaderCommit
 	if prepared == nil {

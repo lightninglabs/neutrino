@@ -713,6 +713,8 @@ func messageKey(message any) string {
 		return fmt.Sprintf("retry:%020d", msg.generation)
 	case *headerSyncCooldownMsg:
 		return fmt.Sprintf("cooldown:%020d", msg.generation)
+	case *headerTipProbeMsg:
+		return fmt.Sprintf("probe:%020d", msg.generation)
 	case *headerSyncBootstrapMsg:
 		return "bootstrap"
 	case *headersMsg:

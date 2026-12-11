@@ -45,6 +45,14 @@ const (
 	// Shutdown cancels it early.
 	headerSyncOpTimeout = 5 * time.Second
 
+	// headerTipProbeInterval is how long header sync may sit with nothing
+	// in flight while the tip is not current, before a connected peer is
+	// asked for headers past it. A peer that is itself still syncing, such
+	// as a full node in initial block download, announces no blocks, so
+	// the height it advertised at connect time falls behind what it can
+	// serve, and nothing else would ask it again.
+	headerTipProbeInterval = 30 * time.Second
+
 	// maxHeaderSyncTimeout caps RTT-derived header sync timeouts. This
 	// keeps a very slow ping sample from creating another long global
 	// stall.
@@ -154,6 +162,12 @@ type headerSyncBootstrapMsg struct{}
 // expires, so the peer can be scheduled again without waiting for an
 // unrelated event.
 type headerSyncCooldownMsg struct {
+	generation uint64
+}
+
+// headerTipProbeMsg wakes the block handler to ask a peer for headers past a
+// tip that is not current, when nothing else is in flight.
+type headerTipProbeMsg struct {
 	generation uint64
 }
 
@@ -298,6 +312,9 @@ type blockManager struct { // nolint:maligned
 
 	headerCooldownTimer *time.Timer
 	headerCooldownID    uint64
+
+	headerTipProbeTimer *time.Timer
+	headerTipProbeID    uint64
 
 	headerSyncBootstrapFirstSeen time.Time
 	headerSyncBootstrapTimer     *time.Timer
@@ -558,6 +575,7 @@ func (b *blockManager) Stop() error {
 	b.disarmHeaderSyncTimeout()
 	b.clearHeaderSyncBootstrapDelay()
 	b.cancelHeaderCooldownWakeup()
+	b.cancelHeaderTipProbe()
 	b.stopHeaderSyncActors()
 
 	return b.chainStore.Stop()
@@ -698,6 +716,10 @@ func (b *blockManager) dispatchInbound(peers *list.List, message any) {
 // separate from the goroutine lets virtual-time transports exercise the same
 // response, disconnect, and timer handlers without starting filter sync.
 func (b *blockManager) handlePeerMessage(peers *list.List, message any) {
+	// Whatever the message did, a tip that is not current must be left
+	// with a request in flight or a probe armed.
+	defer b.armHeaderTipProbe()
+
 	switch msg := message.(type) {
 	case *newPeerMsg:
 		if peerDisconnected(msg.peer) {
@@ -737,6 +759,12 @@ func (b *blockManager) handlePeerMessage(peers *list.List, message any) {
 		}
 		b.headerCommitRetryTimer = nil
 		b.handleDriverEvent(peers, headersync.RetryCommit{})
+	case *headerTipProbeMsg:
+		if msg.generation != b.headerTipProbeID {
+			return
+		}
+		b.headerTipProbeTimer = nil
+		b.probeHeaderTip(peers)
 	case *donePeerMsg:
 		b.handleDonePeerMsg(peers, msg.peer)
 	default:
@@ -1013,8 +1041,11 @@ func (b *blockManager) startSync(peers *list.List) {
 		// equal, it will likely have one soon so it is a reasonable
 		// choice. It also allows the case where both are at 0 such as
 		// during regression test.
+		//
+		// A peer behind our tip stays in the list. The height it
+		// advertised may be stale, as it is for a peer that is itself
+		// still syncing, and probeHeaderTip asks it again later.
 		if sp.LastBlock() < int32(bestHeight) {
-			peers.Remove(e)
 			continue
 		}
 
