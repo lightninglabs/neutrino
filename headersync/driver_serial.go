@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"time"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -35,6 +36,13 @@ type TipHeaders struct {
 	// holdsLease is set by the driver when the sender holds the
 	// tip-following lease.
 	holdsLease bool
+
+	// answersProbe is set by the driver when the message answers a
+	// discovery or range request of ours and leaves our stored chain. A
+	// fork in it is judged like one from the lease holder, since we asked
+	// the peer where its chain goes, but the sender does not take the
+	// lease: it becomes the sync peer only if its branch wins.
+	answersProbe bool
 
 	// HeadersSynced is set when the node believes it is current.
 	HeadersSynced bool
@@ -434,7 +442,9 @@ func (d *Driver) locateFork(event TipHeaders,
 	// reorg, in which case we'll either change our sync
 	// peer or disconnect the peer that sent us these bad
 	// headers.
-	if !event.holdsLease && !event.HeadersSynced {
+	if !event.holdsLease && !event.answersProbe &&
+		!event.HeadersSynced {
+
 		return unattached(errIgnoreTipHeaders)
 	}
 
@@ -802,6 +812,12 @@ func (d *Driver) handleReorgCommitted(ctx context.Context,
 		PeerID: peerID, UnlessGone: true,
 	})
 
+	// Everything above the fork came from the branch we just left: the
+	// tip, the anchors discovered on top of it, and the requests that
+	// start from them. Rewind to the fork before advancing, whatever the
+	// new tip's height, so none of it outlives the reorg.
+	d.rewindTo(ctx, event.Reorg.Fork)
+
 	d.tip.Reset(event.Reorg.Fork)
 	d.tip.Extend(nodes)
 	d.logProgress(nodes)
@@ -836,6 +852,25 @@ func (d *Driver) continueSerial(peerID string, finalHash Hash,
 	return effects
 }
 
+// rewindTo moves the FSM back to node, a header on both the stored chain and
+// the one replacing it. The FSM drops every anchor above it except the
+// checkpoints, and stales the ranges above it. The in-flight discovery and
+// range requests that start above it are marked stale, since no reply to them
+// can match any more: a late honest answer is absorbed rather than left to
+// time out and cost the peer its connection.
+func (d *Driver) rewindTo(ctx context.Context, node headerlist.Node) {
+	height := uint32(node.Height)
+	d.advanceTip(ctx, height, node.Header.BlockHash())
+
+	dropped := d.session.DropRequestsAbove(
+		height, time.Now().Add(d.cfg.RequestTimeout()),
+	)
+	if dropped > 0 {
+		log.Debugf("headersync dropped %d requests above height %d",
+			dropped, height)
+	}
+}
+
 // handleCheckpointRolledBack resets the cache to the checkpoint and drops the
 // peer whose header failed the next one.
 func (d *Driver) handleCheckpointRolledBack(ctx context.Context,
@@ -845,7 +880,7 @@ func (d *Driver) handleCheckpointRolledBack(ctx context.Context,
 
 	node := event.Node
 	d.tip.Reset(node)
-	d.advanceTip(ctx, uint32(node.Height), node.Header.BlockHash())
+	d.rewindTo(ctx, node)
 
 	effects = append(effects, d.rejectCheckpointPeer(event.PeerID)...)
 

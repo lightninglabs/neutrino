@@ -188,7 +188,13 @@ func (s *Session) TimeoutRange(peerID string, requestID uint64,
 	return request, true
 }
 
-// RangeActive returns true when a peer already has an in-flight range request.
+// ActiveRange returns the peer's in-flight range request.
+func (s *Session) ActiveRange(peerID string) (RangeRequest, bool) {
+	request, ok := s.rangeRequests[peerID]
+	return request, ok
+}
+
+// RangeActive reports whether the peer has an in-flight range request.
 func (s *Session) RangeActive(peerID string) bool {
 	_, ok := s.rangeRequests[peerID]
 	return ok
@@ -300,6 +306,48 @@ func (s *Session) TimeoutAnchor(peerID string, requestID uint64,
 func (s *Session) AnchorActive(peerID string) bool {
 	_, ok := s.anchorRequests[peerID]
 	return ok
+}
+
+// DropRequestsAbove stops every in-flight discovery and range request that
+// starts above height, marks each stale until staleUntil, and returns how
+// many it dropped. It is used once the chain above height was replaced: the
+// headers those requests start from are gone, so no reply to them can match,
+// and a late answer is absorbed instead of being read against the new tip.
+// A request that starts at or below height still matches its reply, and the
+// reply path finds its range stale.
+func (s *Session) DropRequestsAbove(height uint32,
+	staleUntil time.Time) int {
+
+	var dropped int
+	for peerID, request := range s.anchorRequests {
+		if request.StartHeight <= height {
+			continue
+		}
+
+		s.FinishAnchor(peerID)
+		s.MarkStale(peerID, staleAnchor(peerID, request, staleUntil))
+		dropped++
+	}
+	for peerID, request := range s.rangeRequests {
+		if request.Assignment.StartHeight <= height {
+			continue
+		}
+
+		s.FinishRange(peerID)
+		s.MarkStale(peerID, StaleRequest{
+			Assignment: request.Assignment,
+			ExpiresAt:  staleUntil,
+		})
+		dropped++
+	}
+
+	return dropped
+}
+
+// ActiveAnchor returns the peer's in-flight anchor discovery request.
+func (s *Session) ActiveAnchor(peerID string) (AnchorRequest, bool) {
+	request, ok := s.anchorRequests[peerID]
+	return request, ok
 }
 
 // ActiveAnchorCount returns the number of active anchor-discovery requests.

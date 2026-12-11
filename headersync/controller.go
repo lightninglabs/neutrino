@@ -624,15 +624,39 @@ func (s *Session) discardInvalidated(result InvalidationResult,
 			})
 		}
 	}
+	// A discovery request from a rejected anchor is still in flight at
+	// its peer. Mark it stale as well, so the reply is absorbed when it
+	// lands rather than read against the tip, where it does not connect
+	// and would cost an honest peer its connection.
 	for peerID, request := range s.anchorRequests {
 		for _, anchor := range result.Anchors {
 			if request.StartHeight == anchor.Height &&
 				request.StartHash == anchor.Hash {
 
 				s.FinishAnchor(peerID)
+				s.MarkStale(peerID, staleAnchor(
+					peerID, request, staleUntil,
+				))
 				break
 			}
 		}
+	}
+}
+
+// staleAnchor describes an in-flight discovery request as a stale request, so
+// its late reply is absorbed like one to a revoked range.
+func staleAnchor(peerID string, request AnchorRequest,
+	expiresAt time.Time) StaleRequest {
+
+	return StaleRequest{
+		Assignment: RangeAssignment{
+			PeerID:      peerID,
+			StartHeight: request.StartHeight,
+			StartHash:   request.StartHash,
+			StopHeight:  request.StopHeight,
+			StopHash:    request.StopHash,
+		},
+		ExpiresAt: expiresAt,
 	}
 }
 

@@ -177,11 +177,8 @@ func (b *blockManager) executeDriverEffect(peers *list.List,
 			return false, nil
 		}
 
-		startHash := effect.StartHash
 		stopHash := effect.StopHash
-		locator := blockchain.BlockLocator(
-			[]*chainhash.Hash{&startHash},
-		)
+		locator := b.headerRequestLocator(effect)
 		err := b.sendHeaderRequest(sp, locator, &stopHash)
 		if err != nil {
 			return false, []headersync.DriverEvent{
@@ -357,4 +354,38 @@ func (b *blockManager) armHeaderSyncRequestTimer(sp *ServerPeer,
 			anchor:      effect.Kind == headersync.RequestAnchor,
 		})
 	})
+}
+
+// headerRequestLocator returns the locator for a driver request. It starts at
+// the request's start hash, then names the known anchors below the start and
+// the store's full locator, so a peer that does not know
+// the start hash answers from the newest of them it does know instead of from
+// genesis. Where that reply lands tells the driver whether our tip is
+// orphaned or the start anchor is one the peer does not have.
+func (b *blockManager) headerRequestLocator(
+	effect headersync.SendGetHeaders) blockchain.BlockLocator {
+
+	startHash := effect.StartHash
+	locator := blockchain.BlockLocator([]*chainhash.Hash{&startHash})
+
+	// The anchors are strictly between the tip and the start, so none of
+	// them repeats the start or a stored hash.
+	for _, hash := range effect.Locator {
+		locator = append(locator, &hash)
+	}
+
+	stored, err := b.cfg.BlockHeaders.LatestBlockLocator()
+	if err != nil {
+		log.Warnf("Unable to read block locator for header "+
+			"request: %v", err)
+
+		return locator
+	}
+	for _, hash := range stored {
+		if *hash != startHash {
+			locator = append(locator, hash)
+		}
+	}
+
+	return locator
 }

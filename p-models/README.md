@@ -13,6 +13,9 @@ then let the implementation follow that contract.
 - `neutrinofiltertip/` models when uncheckpointed filter headers are written:
   the peer quorum, the peers held across rounds, and mismatch resolution,
   under honest churn and byzantine replies.
+- `neutrinoforkselect/` models how header discovery reads a reply that does
+  not start where it asked: an orphaned stored tip, an anchor no honest peer
+  has, and late replies, under the locator and reply rules of each design.
 - `scripts/` contains shared model check entrypoints.
 - `PGenerated/` and `PCheckerOutput/` are generated at repo root and ignored.
 

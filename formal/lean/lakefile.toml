@@ -1,0 +1,10 @@
+name = "forkselect"
+version = "0.1.0"
+defaultTargets = ["forkselect-vectors"]
+
+[[lean_lib]]
+name = "ForkSelect"
+
+[[lean_exe]]
+name = "forkselect-vectors"
+root = "Main"

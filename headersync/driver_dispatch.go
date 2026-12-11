@@ -88,6 +88,11 @@ type SendGetHeaders struct {
 	StartHash   Hash
 	StopHeight  uint32
 	StopHash    Hash
+
+	// Locator holds the hashes of the newest known anchors below the
+	// start, newest first. The executor sends them after the start hash
+	// and before the stored chain's locator.
+	Locator []Hash
 }
 
 func (SendGetHeaders) driverEffect() {}
@@ -276,6 +281,7 @@ func (d *Driver) handleDispatchPeer(ctx context.Context,
 		StartHash:   assignment.StartHash,
 		StopHeight:  assignment.StopHeight,
 		StopHash:    assignment.StopHash,
+		Locator:     d.anchorLocator(ctx, assignment.StartHeight),
 	})
 
 	return effects

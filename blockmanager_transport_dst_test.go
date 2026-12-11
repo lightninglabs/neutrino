@@ -144,6 +144,11 @@ type dstConfig struct {
 	faults dstFault
 	// order seeds the delivery order of same-instant callbacks.
 	order uint64
+
+	// lowCheckpoints adds checkpoints at heights 2 and 4 in a discovery
+	// mode. Production seeds every checkpoint as a trusted anchor, so this
+	// puts anchors below a fork, as on mainnet. Seeds never set it.
+	lowCheckpoints bool
 }
 
 // decodeDSTScript splits a seed into its swarm configuration and op bytes.
@@ -213,8 +218,11 @@ func (d *dstHeaderTransport) SendGetHeaders(peer *ServerPeer,
 			break
 		}
 	}
+	// A peer that knows none of the locator hashes answers from genesis,
+	// as btcd and Bitcoin Core do. That is the reply a node gets when its
+	// whole locator sits on a branch the peer never saw.
 	if !ok {
-		return errors.New("unknown header request locator")
+		start = 0
 	}
 	end, stopKnown := min(d.best, start+d.cap), false
 	if *stop != zeroHash {
@@ -427,6 +435,16 @@ func (d *dstRun) params() chaincfg.Params {
 		params.Checkpoints = []chaincfg.Checkpoint{{
 			Height: dstChainHeight, Hash: &hash,
 		}}
+	}
+	if d.cfg.lowCheckpoints {
+		for _, height := range []int{2, 4} {
+			hash := honest[height].BlockHash()
+			params.Checkpoints = append(params.Checkpoints,
+				chaincfg.Checkpoint{
+					Height: int32(height), Hash: &hash,
+				},
+			)
+		}
 	}
 	return params
 }
@@ -1344,6 +1362,24 @@ var dstRegressionSeeds = []string{
 	"195120c67404a29dc585cb8637de9b98c333e983a88d92704c",
 	"ded4487caf9a7882f5425aeef6378aab1779baf98a6629f1bde352",
 	"7453a47a3d22a22f18b5abbffa735e7e8c81bf47ada842d000dc95854477",
+	// A node whose stored tip was orphaned while it was stopped, and an
+	// unvalidated anchor no honest peer knows. Both stalled discovery
+	// once peers answered an unknown locator from genesis, as real ones
+	// do. The rest are honest anchors wrongly rejected on a late reply
+	// by an earlier version of that fix.
+	"a2405eaa4967d3d63b2c1f8f",
+	"fdd0c9720864fe8207034484dd6ecc47a749f0568601faaba7",
+	"c5d9f9aaa15a68c3839f", "3a5f6c3f8a599ac6cddd2c6b3f728eb0",
+	"a8369874e9cb4b382946d1031a4ecdad98aef92d69d831e789614565745b",
+	"b33dfa1f13589d746bc11da0229964490c921830bccf599f9e85",
+	"a8c943e4d6aa6ebf2144a151f8d195e642332e8483",
+	"5374bfd8d312081b844a3ce304b2508f098f39d61e955055",
+	"7c1eac6cfea552a9f288ce98f4deaeb0b6467c30e44590e77fba433d3b",
+	// An unvalidated anchor no honest peer knows, two spans above the
+	// tip, and ranges leased from one. Peers answered from below the
+	// start, the reply was dropped, and each honest lessee timed out.
+	"627a90ca47b81c844965b35ba8b3e93a12b9dd4a", "57e3869a79cb901ba0c0",
+	"2569a4aa5a07db14680fee2bef3fdb1498f62e57436c5b61b7932cc925c00a3f",
 	// A late discovery reply matched to a range from the same locator,
 	// and heal phases that lost peers mid-recovery.
 	"c549a8254d53ba71b6c1416f29523562a5",
@@ -1394,6 +1430,13 @@ var dstRegressionSeeds = []string{
 	"aecab34c59bb103ea898c7c357d9aa5baff19fc3e6356ab43b37",
 	"95fa5afe7fd958e24d1739244c793b813bdb8e99335f",
 	"0e4ff9ec33eef329041c7327304be653c92991f37e6ef9",
+	// Rejecting an anchor that another peer contradicts dropped an honest
+	// peer's discovery request from it, and the late reply was read
+	// against the tip and disconnected the peer.
+	"b17723de27092b2886d3863096beea",
+	// A range reply that forked below a checkpoint was judged on the
+	// serial path and lost, and nothing moved sync along afterwards.
+	"bfdb8fdefa88449e5975b1f4b9f715b9db",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.
@@ -1943,4 +1986,64 @@ func runAmbiguousCommit(t *testing.T, mode dstMode, store dstStoreMode) {
 		d.heal()
 		require.NoError(t, d.quiescent(), d.describe())
 	})
+}
+
+// TestHeaderTransportOrphanedTip checks that a node whose stored tip was
+// orphaned while it was offline reorgs onto the heavier chain after a
+// restart. The peers switch to the reorg branch while the block manager is
+// stopped, so the restart sees a stored tip they no longer serve, and the
+// node is behind them, which sends it through anchor discovery.
+//
+// The checkpointed variants put checkpoints below the fork. Those are trusted
+// anchors, and a locator that names them ahead of the stored chain gets an
+// answer from the last checkpoint, which never reaches the fork.
+func TestHeaderTransportOrphanedTip(t *testing.T) {
+	for _, mode := range []dstMode{
+		dstModeFrontier1, dstModeFrontier2,
+	} {
+		for _, low := range []bool{false, true} {
+			name := mode.String()
+			if low {
+				name += "_checkpointed"
+			}
+			cfg := dstConfig{mode: mode, lowCheckpoints: low}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					runOrphanedTip(t, cfg)
+				})
+			})
+		}
+	}
+}
+
+func runOrphanedTip(t *testing.T, cfg dstConfig) {
+	d := newDSTRun(t, cfg)
+	d.heal()
+	require.NoError(t, d.quiescent(), d.describe())
+
+	// Stop, move every peer to the heavier branch that forks below our
+	// tip, and come back over the same stores.
+	require.NoError(t, d.bm.Stop())
+	synctest.Wait()
+	fixture := dstChains()
+	_, storedTip, err := d.store.ChainTip()
+	require.NoError(t, err)
+	d.inv.orphaned = d.transport.chain[:storedTip+1]
+	d.transport.chain = fixture.reorg
+	d.transport.best = uint32(len(fixture.reorg) - 1)
+	d.target = d.transport.best
+	d.inv.reorg = true
+	for _, peer := range d.current {
+		if peer != nil {
+			peer.UpdateLastBlockHeight(int32(d.transport.best))
+		}
+	}
+	d.restart()
+	d.heal()
+	require.NoError(t, d.quiescent(), d.describe())
+
+	tip, height, err := d.store.ChainTip()
+	require.NoError(t, err)
+	require.Equal(t, d.transport.best, height)
+	require.Equal(t, fixture.reorg[height].BlockHash(), tip.BlockHash())
 }

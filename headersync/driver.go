@@ -418,7 +418,7 @@ func (d *Driver) dispatch(ctx context.Context, event DriverEvent,
 		effects = d.handleAnchorPipelined(ctx, event, view)
 
 	case anchorPlanned:
-		effects = d.handleAnchorPlanned(event, view)
+		effects = d.handleAnchorPlanned(ctx, event, view)
 
 	case anchorWaiting:
 		effects = d.handleAnchorWaiting(event)
