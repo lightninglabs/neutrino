@@ -195,7 +195,9 @@ func runSwarmSeed(t *testing.T, seed int64) bool {
 		lastNotFound := func() time.Time {
 			var last time.Time
 			for _, notFound := range notFounds {
-				if notFound == nil || notFound.count.Load() == 0 {
+				if notFound == nil ||
+					notFound.count.Load() == 0 {
+
 					continue
 				}
 				at := time.Unix(0, notFound.last.Load())
