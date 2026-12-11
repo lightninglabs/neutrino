@@ -153,3 +153,64 @@ jobs:
 
       - name: check
         run: SCHEDULES=3000 MAX_STEPS=1000 TIMEOUT=900 ./p-models/scripts/check.sh
+
+  ########################
+  # failure tracking
+  ########################
+  # Scheduled runs notify only the user who last changed the schedule, so
+  # failures are tracked in an issue instead. A failing run opens an issue
+  # labeled dst-nightly-failure, or comments on the open one, and the next
+  # passing run closes it. Manually dispatched runs are left alone, they are
+  # usually started to test something.
+  report:
+    name: Report nightly result
+    needs: [fuzz, swarm, cfh-swarm, p-models]
+    if: ${{ !cancelled() && github.event_name == 'schedule' && github.repository == 'lightninglabs/neutrino' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Required to list the failed jobs of the run.
+      actions: read
+      # Required to open, comment on and close the tracking issue.
+      issues: write
+    steps:
+      - name: Open, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # A job lost to a runner shutdown ends cancelled rather than
+          # failed, so it counts as a failure too.
+          RESULT: ${{ (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && 'failure' || 'success' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: dst-nightly-failure
+        run: |
+          issue=$(gh issue list --label "$LABEL" --state open --limit 1 \
+            --json number --jq '.[0].number // empty')
+
+          if [[ "$RESULT" == "success" ]]; then
+            if [[ -n "$issue" ]]; then
+              gh issue close "$issue" --comment \
+                "The [DST nightly run](${RUN_URL}) passed again on ${GITHUB_SHA:0:12}."
+            fi
+            exit 0
+          fi
+
+          failed=$(gh api --paginate \
+            "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or
+              .conclusion == "timed_out" or .conclusion == "cancelled") |
+              "- [\(.name)](\(.html_url))"') ||
+            failed="(failed to list the jobs)"
+          body=$(printf '%s\n\n%s\n\n%s\n\n%s\n' \
+            "The [DST nightly run](${RUN_URL}) on ${GITHUB_SHA:0:12} finished with result \`${RESULT}\`." \
+            "Failed jobs:" "${failed:-(none reported)}" \
+            "A failing fuzz target uploads its input as a run artifact, and a failing swarm campaign names the failing seed in its job log.")
+
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh label create "$LABEL" --color b60205 --force \
+              --description "Tracks a failing DST nightly run"
+            gh issue create --title "DST nightly failure" --label "$LABEL" \
+              --body "$body"
+          fi
