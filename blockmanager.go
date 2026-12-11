@@ -920,12 +920,26 @@ func (b *blockManager) handleNoProgressReply(peers *list.List,
 		return
 	}
 
+	b.setSyncPeer(nil)
+
+	// The last candidate stays in the list, so the tip probe can ask it
+	// again. Bitcoin Core answers with nothing while its active chain has
+	// less than the minimum chain work, which covers most of its initial
+	// block download, and it announces nothing once past it either.
+	// Choosing a new sync peer now would only pick it again.
+	if peers.Len() == 1 {
+		log.Debugf("Sync peer %s advertises height %d but sent no "+
+			"headers past %d; asking it again later",
+			peer.Addr(), peer.LastBlock(), height)
+
+		return
+	}
+
 	log.Infof("Sync peer %s advertises height %d but sent no headers "+
 		"past %d; selecting a new sync peer", peer.Addr(),
 		peer.LastBlock(), height)
 
 	removeSyncCandidate(peers, peer)
-	b.setSyncPeer(nil)
 	b.startSync(peers)
 }
 
