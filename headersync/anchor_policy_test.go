@@ -195,6 +195,34 @@ func TestContradictsRangeStopEvidence(t *testing.T) {
 	require.False(t, contradictsRangeStop(rng, gap))
 }
 
+// TestShortOfRangeStop checks which replies count as a peer whose chain ends
+// below a range's stop: an empty reply, or a connected prefix from the range
+// start that stops early. Anything else is judged as a fault.
+func TestShortOfRangeStop(t *testing.T) {
+	start := testHash(100)
+	honest := makeTestHeaders(start, 6)
+	rng := HeaderRange{
+		StartHeight: 2, StartHash: start, StopHeight: 5,
+		StopHash: honest[2].BlockHash(),
+	}
+
+	require.True(t, shortOfRangeStop(rng, nil))
+	require.True(t, shortOfRangeStop(rng, honest[:1]))
+	require.True(t, shortOfRangeStop(rng, honest[:2]))
+
+	// A full or overlong reply is judged on its stop header.
+	require.False(t, shortOfRangeStop(rng, honest[:3]))
+	require.False(t, shortOfRangeStop(rng, honest))
+
+	// A short reply from another start or with a gap is a fault.
+	require.False(t, shortOfRangeStop(
+		rng, makeTestHeaders(testHash(101), 2),
+	))
+	gap := makeTestHeaders(start, 2)
+	gap[1].PrevBlock = testHash(200)
+	require.False(t, shortOfRangeStop(rng, gap))
+}
+
 // TestControllerAnchorConflictFlagsConflict checks that a well formed reply
 // naming another hash than the recorded anchor is reported as a conflict, not
 // as an invalid response. The caller punishes the latter and neither side of

@@ -193,12 +193,15 @@ func (d *Driver) handleRangeReply(ctx context.Context, event rangeReply,
 		valid = false
 	}
 
-	// A peer asked for blocks past its advertised height answers with
-	// nothing, which is honest. Hold it back for a cooldown instead of
+	// A reply that stops short of the range's stop without any other fault
+	// proves nothing against the peer. A peer whose chain ends below the
+	// stop, such as a full node still in initial block download, answers
+	// with the headers it has. Bitcoin Core answers with nothing at all,
+	// whatever height it advertised, while its active chain has less than
+	// the minimum chain work. Hold the peer back for a cooldown instead of
 	// quarantining and disconnecting it; the range is replanned either
 	// way.
-	lagging := len(headers) == 0 &&
-		event.peerHeight < int32(rng.StopHeight)
+	lagging := shortOfRangeStop(rng, headers)
 
 	// A well formed reply that holds a different header at the range's
 	// stop height refutes the stop hash. When only an unvalidated
