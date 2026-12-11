@@ -35,9 +35,9 @@ func quarantinePeer(t *testing.T, wm WorkManager, worker,
 	}
 }
 
-// TestWorkManagerQuarantinedOnlyPeerStillServes checks that quarantining the
-// only peer does not stop queries for the whole quarantine. Once its hard
-// cooldown lapses the peer gets the job as the last resort, and its answer
+// TestWorkManagerQuarantinedOnlyPeerStillServes checks that neither a hard
+// cooldown nor a quarantine of the only peer stops queries. The peer gets the
+// job back as the last resort straight after each timeout, and its answer
 // lifts the quarantine.
 func TestWorkManagerQuarantinedOnlyPeerStillServes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -54,14 +54,9 @@ func TestWorkManagerQuarantinedOnlyPeerStillServes(t *testing.T) {
 			sendResult(t, w, job, ErrQueryTimeout)
 			synctest.Wait()
 
-			// The peer is in hard cooldown, which is never
-			// relaxed, so the retry waits until it lapses. After
-			// the last timeout the peer is also quarantined for
-			// far longer than that.
-			requireNoJob(t, w)
-			time.Sleep(failedPeerCooldown + time.Second)
-			synctest.Wait()
-
+			// The peer is in hard cooldown, and after the last
+			// timeout also quarantined, but it is the only peer,
+			// so the retry goes straight back to it.
 			job = recvJob(t, w, result)
 		}
 
