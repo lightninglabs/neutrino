@@ -217,3 +217,62 @@ func TestWorkManagerOnlyPeerRunsQueuedWorkAfterTimeout(t *testing.T) {
 		require.Less(t, time.Since(start), failedPeerCooldown)
 	})
 }
+
+// TestAssignQueuedWorkWaitsForSendBlockedPeer checks that a job waits for a
+// healthy peer that is only waiting for its worker to take a job, rather than
+// going to a peer in hard cooldown. The healthy peer is retried within
+// scheduleRetryInterval.
+func TestAssignQueuedWorkWaitsForSendBlockedPeer(t *testing.T) {
+	t.Parallel()
+
+	healthy, _ := newOwnedWorkWorker("a")
+	cooled, _ := newOwnedWorkWorker("b")
+	until := time.Now().Add(time.Minute)
+	cooled.cooldown, cooled.hardCooldown = until, until
+
+	d := newOwnedWorkDispatcher(map[string]*activeWorker{
+		"a": healthy, "b": cooled,
+	})
+	d.sendBlocked["a"] = struct{}{}
+
+	job := &queryJob{index: 1, timeout: minQueryTimeout}
+	d.work.Push(job)
+	d.queries[job.index] = 1
+
+	require.False(t, d.assignQueuedWork())
+	require.Empty(t, cooled.localWork)
+	require.Empty(t, healthy.localWork)
+
+	next, ok := d.work.Peek()
+	require.True(t, ok)
+	require.Same(t, job, next)
+}
+
+// TestAssignQueuedWorkAvoidsBusyHardCooldownPeer checks that a peer in hard
+// cooldown that is busy with a job it took as a last resort gets no more work
+// while a healthy peer can take it, even a healthy peer with more queued.
+func TestAssignQueuedWorkAvoidsBusyHardCooldownPeer(t *testing.T) {
+	t.Parallel()
+
+	cooled, _ := newOwnedWorkWorker("a")
+	until := time.Now().Add(time.Minute)
+	cooled.cooldown, cooled.hardCooldown = until, until
+	cooled.activeJob = &queryJob{index: 1, timeout: minQueryTimeout}
+
+	healthy, _ := newOwnedWorkWorker("b")
+	healthy.activeJob = &queryJob{index: 2, timeout: minQueryTimeout}
+	healthy.localWork = []*queryJob{{index: 3, timeout: minQueryTimeout}}
+
+	d := newOwnedWorkDispatcher(map[string]*activeWorker{
+		"a": cooled, "b": healthy,
+	})
+
+	job := &queryJob{index: 4, timeout: minQueryTimeout}
+	d.work.Push(job)
+	d.queries[job.index] = 1
+
+	require.True(t, d.assignQueuedWork())
+	require.Empty(t, cooled.localWork)
+	require.Len(t, healthy.localWork, 2)
+	require.Same(t, job, healthy.localWork[1])
+}

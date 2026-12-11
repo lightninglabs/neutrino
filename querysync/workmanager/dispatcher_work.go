@@ -396,8 +396,8 @@ func (d *dispatcher) assignToPeer(job *queryJob, batchNum uint64,
 				continue
 			}
 
-			// Quarantined peers are the very last resort, under
-			// the same condition.
+			// Quarantined peers are the very last resort, once
+			// every peer is blocked.
 			if avoidingQuarantine && d.allBlocked(blocked) {
 				for peer := range avoided.quarantined {
 					delete(blocked, peer)

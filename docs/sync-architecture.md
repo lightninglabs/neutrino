@@ -416,13 +416,13 @@ becomes quarantined, or enters the hard cooldown that follows a timeout or
 itself on `workerExits` and the dispatcher removes it at once, so a
 disconnected peer holds no jobs.
 
-A job is never left without a peer because of these states. When every
-connected peer is blocked for it, the job goes to a peer in soft cooldown,
-then to one in the hard cooldown that follows a timeout, and last to a
-quarantined one. A node with a single peer therefore retries that peer at
-once after a timeout, with the doubled timeout. The cooldown that follows
-`ErrPeerNotFound` is not relaxed, since that failure returns as fast as the
-peer answers.
+These states fall back to the peers they hold back. When every connected
+peer is blocked for a job, the job goes to a peer in soft cooldown, then to
+one in the hard cooldown that follows a timeout, and last to a quarantined
+one. A node with a single peer therefore retries that peer at once after a
+timeout, with the doubled timeout. The cooldown that follows
+`ErrPeerNotFound` is the exception: it is not relaxed, since that failure
+returns as fast as the peer answers, so a job can wait for it to end.
 
 The all-peer filter-header checks (`getCheckpts` and the uncheckpointed
 `getcfheaders` round) go through the work manager's `Broadcaster` interface

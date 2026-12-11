@@ -546,10 +546,6 @@ func (d *dispatcher) workerState(peerID string, worker *activeWorker,
 	case peerID == opts.ready:
 		return querysync.PeerReady, false
 
-	// A strict cooldown is never relaxed.
-	case worker.activeJob == nil && now.Before(worker.strictCooldown):
-		return querysync.PeerBlocked, true
-
 	// A quarantined or hard cooled down peer is only busy when it took a
 	// job as the last resort, so more work must not queue behind it while
 	// others can take it.
