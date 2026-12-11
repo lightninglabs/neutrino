@@ -143,6 +143,12 @@ func (b *blockManager) handleHeaderSyncTimeoutMsg(peers *list.List,
 		return
 	}
 
+	// The current deadline fired, so it is no longer armed, whatever
+	// happens below. Leaving the timer set would tell every check of
+	// headerSyncTimer that a serial request is still in flight, and the
+	// cooldown wake would then never start one.
+	b.headerSyncTimer = nil
+
 	if b.SyncPeer() != msg.peer {
 		return
 	}
