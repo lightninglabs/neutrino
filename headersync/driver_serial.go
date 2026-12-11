@@ -9,7 +9,6 @@ package headersync
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math/big"
 
 	"github.com/btcsuite/btcd/blockchain"
@@ -201,8 +200,7 @@ var errForkUnattached = errors.New("fork does not attach to the chain")
 // errForkBelowCheckpoint is the failure of a header that attaches to our chain
 // below a checkpoint we've already synchronized past. The peer is on a chain
 // the checkpoints rule out, so it can't serve anything on ours.
-var errForkBelowCheckpoint = fmt.Errorf("%w: forks below a checkpoint",
-	errForkUnattached)
+var errForkBelowCheckpoint = errors.New("fork attaches below a checkpoint")
 
 // handleTipHeaders decides what a headers message that follows the tip means.
 // Each step that can reject the message fails with an error, and the one place
@@ -267,9 +265,7 @@ func (d *Driver) tipFailureEffects(peerID string, err error) []DriverEffect {
 		return nil
 
 	case errors.Is(err, errForkBelowCheckpoint):
-		return []DriverEffect{DisconnectTipPeer{
-			PeerID: peerID, OffChain: true,
-		}}
+		return d.disconnectOffChainPeer(peerID)
 
 	default:
 		return d.disconnectTipPeer(peerID)
@@ -279,6 +275,12 @@ func (d *Driver) tipFailureEffects(peerID string, err error) []DriverEffect {
 // disconnectTipPeer asks for the peer to be disconnected.
 func (d *Driver) disconnectTipPeer(peerID string) []DriverEffect {
 	return []DriverEffect{DisconnectTipPeer{PeerID: peerID}}
+}
+
+// disconnectOffChainPeer asks for a peer whose headers contradict a checkpoint
+// to be disconnected, as one on a chain we'll never accept.
+func (d *Driver) disconnectOffChainPeer(peerID string) []DriverEffect {
+	return []DriverEffect{DisconnectTipPeer{PeerID: peerID, OffChain: true}}
 }
 
 // extendSerialTip commits a batch that extends the validation chain, without
@@ -754,7 +756,18 @@ func (d *Driver) handleReorgCommitted(ctx context.Context,
 		log.Warnf("Reorg attempt that has less work than known chain "+
 			"or fails a checkpoint, from peer %s -- disconnecting",
 			peerID)
-		effects = append(effects, d.disconnectTipPeer(peerID)...)
+
+		// Only a branch that fails a checkpoint is on a chain we'll
+		// never accept. One with less work may still win later.
+		if event.Mismatch != 0 {
+			effects = append(
+				effects, d.disconnectOffChainPeer(peerID)...,
+			)
+		} else {
+			effects = append(
+				effects, d.disconnectTipPeer(peerID)...,
+			)
+		}
 		effects = append(effects, d.restartSyncIfIdle()...)
 
 		return effects
@@ -871,7 +884,7 @@ func (d *Driver) handleSnapshotAdopted(ctx context.Context,
 func (d *Driver) rejectCheckpointPeer(peerID string) []DriverEffect {
 	var effects []DriverEffect
 
-	effects = append(effects, d.disconnectTipPeer(peerID)...)
+	effects = append(effects, d.disconnectOffChainPeer(peerID)...)
 	effects = append(effects, d.restartSyncIfIdle()...)
 
 	return effects

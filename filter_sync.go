@@ -104,20 +104,24 @@ func (o *offChainPeers) mark(addr string, now time.Time) {
 	o.until[addr] = now.Add(cfHeaderQuorumHold)
 }
 
-// marked reports whether the peer at addr carries a mark that hasn't expired
-// at now, and drops the mark once it has.
-func (o *offChainPeers) marked(addr string, now time.Time) bool {
+// live returns the addresses whose marks haven't expired at now, and drops
+// the expired ones. A round filters every list it counts from this one
+// snapshot, so a mark that lands mid-count can't apply to one list and not
+// another.
+func (o *offChainPeers) live(now time.Time) map[string]struct{} {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	until, ok := o.until[addr]
-	if ok && !now.Before(until) {
-		delete(o.until, addr)
-
-		return false
+	live := make(map[string]struct{}, len(o.until))
+	for addr, until := range o.until {
+		if !now.Before(until) {
+			delete(o.until, addr)
+			continue
+		}
+		live[addr] = struct{}{}
 	}
 
-	return ok
+	return live
 }
 
 // filterSyncLoop runs regular filter header sync. It must be run as a
@@ -1620,8 +1624,9 @@ func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 	// answered, whether it left, joined mid-round or left in an earlier
 	// round. Taking it out of both lists keeps it from counting as either,
 	// and a reply from it still counts, as any reply does.
-	before = c.onChainPeers(before, now)
-	after = c.onChainPeers(after, now)
+	offChain := c.offChain.live(now)
+	before = onChainPeers(before, offChain)
+	after = onChainPeers(after, offChain)
 
 	departed := c.departedPeers()
 	seen := make(map[cfHeaderPeer]struct{}, len(before)+len(after))
@@ -1647,10 +1652,8 @@ func (c *cfHeaderSync) quorum(before, after []cfHeaderPeer,
 
 	// Drop the marked peers last, so a marked peer carried over from the
 	// last round doesn't count either.
-	for addr := range departed {
-		if c.offChain.marked(addr, now) {
-			delete(departed, addr)
-		}
+	for addr := range offChain {
+		delete(departed, addr)
 	}
 
 	need := cfHeaderQuorum(departed, before, after, answered, now)
@@ -1736,13 +1739,13 @@ func cfHeaderQuorum(departed map[string]time.Time, before,
 	return len(counted)/2 + 1
 }
 
-// onChainPeers returns the peers without a current off-chain mark.
-func (c *cfHeaderSync) onChainPeers(peers []cfHeaderPeer,
-	now time.Time) []cfHeaderPeer {
+// onChainPeers returns the peers whose addresses aren't in offChain.
+func onChainPeers(peers []cfHeaderPeer,
+	offChain map[string]struct{}) []cfHeaderPeer {
 
 	kept := make([]cfHeaderPeer, 0, len(peers))
 	for _, peer := range peers {
-		if !c.offChain.marked(peer.addr, now) {
+		if _, ok := offChain[peer.addr]; !ok {
 			kept = append(kept, peer)
 		}
 	}
