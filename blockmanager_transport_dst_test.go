@@ -345,7 +345,7 @@ func setupDSTBlockManager(t *testing.T) (*blockManager,
 		},
 	})
 	require.NoError(t, err)
-	collectInbox(bm)
+	collectInbox(t, bm)
 	t.Cleanup(func() { _ = bm.Stop() })
 
 	return bm, store
@@ -506,7 +506,7 @@ func (d *dstRun) build() {
 		},
 	})
 	require.NoError(t, err)
-	d.in = collectInbox(bm)
+	d.in = collectInbox(t, bm)
 
 	// Replace the default runtime so discovery modes can use a scaled cap
 	// and the two-observation policy. The dispatch mirror is the same

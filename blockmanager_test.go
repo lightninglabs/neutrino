@@ -112,7 +112,7 @@ func setupBlockManager(t *testing.T) (*blockManager, headerfs.BlockHeaderStore,
 		return nil, nil, nil, fmt.Errorf("unable to create "+
 			"blockmanager: %v", err)
 	}
-	collectInbox(bm)
+	collectInbox(t, bm)
 	t.Cleanup(func() { _ = bm.Stop() })
 
 	return bm, hdrStore, cfStore, nil

@@ -23,8 +23,10 @@ var inboxes sync.Map
 
 // collectInbox makes the block manager hand its messages to the returned
 // inbox instead of the handler's mailbox. A test that starts the handler must
-// not call it.
-func collectInbox(bm *blockManager) *testInbox {
+// not call it. The inbox is forgotten when the test ends: the map is keyed by
+// the block manager, so an entry left behind keeps the block manager and
+// everything its callbacks reach alive for the rest of the test binary.
+func collectInbox(t *testing.T, bm *blockManager) *testInbox {
 	in := &testInbox{
 		peer:    make(chan any, MaxPeers*3),
 		timer:   make(chan any, MaxPeers*3),
@@ -33,6 +35,7 @@ func collectInbox(bm *blockManager) *testInbox {
 		result:  make(chan chainstore.Result, 1),
 	}
 	inboxes.Store(bm, in)
+	t.Cleanup(func() { inboxes.Delete(bm) })
 
 	bm.setDeliver(func(message any) {
 		switch msg := message.(type) {
