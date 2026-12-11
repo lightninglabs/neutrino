@@ -42,6 +42,12 @@ const (
 	// dstMaxSteps bounds the scripted fault phase of one run.
 	dstMaxSteps = 32
 
+	// dstMaxBurst bounds how many requests one peer answers in a single
+	// op without virtual time moving. A sync of the fixture chain needs a
+	// handful, so reaching it means production asks again for every
+	// reply: a getheaders loop with a peer that answers at once.
+	dstMaxBurst = 64
+
 	// dstHealRounds bounds the recovery phase of one run.
 	dstHealRounds = 64
 
@@ -1033,7 +1039,12 @@ func (d *dstRun) step(value byte) {
 	case op == 4:
 		if d.enabled(dstFaultStall) && sub%2 == 1 {
 			// Keep one peer responsive while the others stall.
-			for d.reply(slot, dstReplyHonest) {
+			for burst := 0; d.reply(slot, dstReplyHonest); burst++ {
+				if burst == dstMaxBurst {
+					d.t.Fatalf("peer in slot %d answered %d "+
+						"requests without time "+
+						"moving", slot, burst)
+				}
 			}
 			for _, peer := range d.current {
 				if peer != nil && d.transport.queuedFor(peer) {
@@ -1443,6 +1454,11 @@ var dstCorpus = [][]byte{
 // their original mode. Seeds saved before the catch-up fault existed had
 // bit 12 of their fault mask cleared, so they keep their original faults.
 var dstRegressionSeeds = []string{
+	// An anchor reply past a catching-up peer's advertised height left
+	// the target stale, so discovery asked again for the span the reply
+	// went past, at once and for as long as the peer answered.
+	"adb73d0fc9e67baa36f398cc44c54495289ce898",
+	"6c531438f254a5c8cbe469b462bd4de12919b539d9600530d59eb81f3aa1",
 	// Ambiguous commit stall, B2 ban, torn write in frontier discovery.
 	"01ffef180f0f", "00ffef280f0f", "03ffef000c0f",
 	// F12 sticky rejection and F11 discovery livelock.
