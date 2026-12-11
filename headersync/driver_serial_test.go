@@ -2,6 +2,7 @@ package headersync
 
 import (
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -91,7 +92,13 @@ func newSerialTestDriver(chain []*wire.BlockHeader) *Driver {
 	fsm := NewHeaderSyncFSM(0, chain[0].BlockHash(), DefaultConfig())
 	runtime := &Runtime{manager: NewManager(fsm)}
 
-	return newDriver(runtime, NewSession(), tip, DriverConfig{})
+	// A checkpoint rollback rewinds the tip, which marks the requests above
+	// it stale until a request timeout from now.
+	cfg := DriverConfig{
+		RequestTimeout: func() time.Duration { return time.Minute },
+	}
+
+	return newDriver(runtime, NewSession(), tip, cfg)
 }
 
 // TestTipHeadersDisconnectsUnconnected checks that a message whose headers do
