@@ -853,11 +853,19 @@ func testRescanResults(harness *neutrinoHarness, t *testing.T) {
 	// is somewhat random, depending on how quickly the nodes process each
 	// other's notifications vs finding new blocks, but the two nodes
 	// should remain fully synchronized with each other at the end.
-	go harness.h2.Client.Generate(75)
-	harness.h1.Client.Generate(50)
+	h2Done := make(chan error, 1)
+	go func() {
+		_, err := harness.h2.Client.Generate(75)
+		h2Done <- err
+	}()
+	if _, err := harness.h1.Client.Generate(50); err != nil {
+		t.Fatalf("Couldn't generate blocks on h1: %s", err)
+	}
+	if err := <-h2Done; err != nil {
+		t.Fatalf("Couldn't generate blocks on h2: %s", err)
+	}
 
-	err = rpctest.JoinNodes([]*rpctest.Harness{harness.h1, harness.h2},
-		rpctest.Blocks)
+	err = joinRacingNodes(harness.h1, harness.h2)
 	if err != nil {
 		t.Fatalf("Couldn't sync h1 and h2: %s", err)
 	}
@@ -1759,6 +1767,51 @@ func csd(harnesses []*rpctest.Harness) error {
 		}
 	}
 	return rpctest.JoinNodes(harnesses, rpctest.Blocks)
+}
+
+// joinRacingNodes waits for two nodes that mined competing blocks to agree on
+// a best block. They can settle on two tips with equal work, and each keeps the
+// one it saw first, so rpctest.JoinNodes would wait forever. Whenever both tips
+// hold still without agreeing, we mine one more block on a, which gives its
+// chain more work for b to follow.
+func joinRacingNodes(a, b *rpctest.Harness) error {
+	const (
+		poll    = 100 * time.Millisecond
+		settled = 3 * time.Second
+		timeout = 2 * time.Minute
+	)
+
+	deadline := time.Now().Add(timeout)
+	var lastA, lastB chainhash.Hash
+	stableSince := time.Now()
+	for time.Now().Before(deadline) {
+		hashA, _, err := a.Client.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		hashB, _, err := b.Client.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		if *hashA == *hashB {
+			return nil
+		}
+
+		if *hashA != lastA || *hashB != lastB {
+			lastA, lastB = *hashA, *hashB
+			stableSince = time.Now()
+		} else if time.Since(stableSince) >= settled {
+			if _, err := a.Client.Generate(1); err != nil {
+				return err
+			}
+			stableSince = time.Now()
+		}
+
+		time.Sleep(poll)
+	}
+
+	return fmt.Errorf("nodes didn't agree on a best block after %v",
+		timeout)
 }
 
 // checkErrChan tries to read the passed error channel if possible and logs the
