@@ -746,6 +746,37 @@ func TestHeaderSyncEmptyReplyFromLastPeer(t *testing.T) {
 	require.Empty(t, punished)
 }
 
+// TestHeaderTipProbeDuringCooldown checks that the tip probe asks a connected
+// peer while another peer's cooldown wake is armed. A sync peer that stalled
+// is quarantined and arms a cooldown wake of two minutes. The probe used to
+// count that wake as header work in flight, so a node whose remaining peer was
+// still catching up asked nobody until the wake fired, and the wake only
+// restarted sync from the stale advertised heights.
+func TestHeaderTipProbeDuringCooldown(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	bm.headerSyncTimeout = time.Hour
+	require.False(t, bm.BlockHeadersSynced())
+
+	// The peer advertised no more than our tip when it connected, as a
+	// peer still in initial block download may.
+	peer := newTestServerPeer(t, "127.0.0.1:8333", 0)
+	peers := list.New()
+	peers.PushBack(peer)
+
+	bm.armHeaderCooldownWake(time.Now().Add(defaultHeaderPeerCooldown))
+	t.Cleanup(bm.cancelHeaderCooldownWakeup)
+	require.NotNil(t, bm.headerCooldownTimer)
+
+	bm.probeHeaderTip(peers)
+	require.Equal(t, peer, bm.SyncPeer(),
+		"the tip probe waited for another peer's cooldown")
+	require.NotNil(t, bm.headerSyncTimer,
+		"the probe's request must carry a deadline")
+}
+
 // headers wraps the different headers and filters used throughout the tests.
 type headers struct {
 	blockHeaders []headerfs.BlockHeader
