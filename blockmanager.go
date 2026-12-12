@@ -316,6 +316,11 @@ type blockManager struct { // nolint:maligned
 	headerTipProbeTimer *time.Timer
 	headerTipProbeID    uint64
 
+	// headerTipProbePeer is the peer the last tip probe asked. The next
+	// probe asks the candidate after it, so that probes rotate across
+	// every candidate.
+	headerTipProbePeer *ServerPeer
+
 	// headerNoProgress records, for each candidate whose serial reply was
 	// empty while it advertised more than our tip, the tip and advertised
 	// heights at that reply. startSync passes over such a peer until one

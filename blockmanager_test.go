@@ -803,6 +803,48 @@ func TestHeaderSyncEmptyRepliesKeepCandidates(t *testing.T) {
 	require.NotNil(t, bm.headerSyncTimer)
 }
 
+// TestHeaderTipProbeRotates checks that successive tip probes ask every
+// connected candidate in turn. The probe used to ask the peer advertising the
+// most each time, so with several peers still syncing it kept asking the same
+// one while another may have had the headers.
+func TestHeaderTipProbeRotates(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	bm.headerSyncTimeout = time.Hour
+	require.False(t, bm.BlockHeadersSynced())
+
+	peers := list.New()
+	for i, height := range []int32{100, 90, 80} {
+		addr := fmt.Sprintf("127.0.0.%d:8333", i+1)
+		peers.PushBack(newTestServerPeer(t, addr, height))
+	}
+
+	gone := newTestServerPeer(t, "127.0.0.4:8333", 120)
+	gone.Disconnect()
+	peers.PushBack(gone)
+
+	asked := make(map[*ServerPeer]int)
+	for i := 0; i < 2*(peers.Len()-1); i++ {
+		bm.probeHeaderTip(peers)
+		sp := bm.SyncPeer()
+		require.NotNil(t, sp, "probe %d asked nobody", i)
+		require.NotEqual(t, gone, sp)
+		asked[sp]++
+
+		// Settle the probe's request so the next one may run.
+		bm.disarmHeaderSyncTimeout()
+		bm.setSyncPeer(nil)
+	}
+
+	require.Len(t, asked, peers.Len()-1,
+		"the tip probe did not rotate across the candidates")
+	for sp, n := range asked {
+		require.Equal(t, 2, n, "peer %s", sp.Addr())
+	}
+}
+
 // headers wraps the different headers and filters used throughout the tests.
 type headers struct {
 	blockHeaders []headerfs.BlockHeader
