@@ -1455,6 +1455,11 @@ var dstCorpus = [][]byte{
 // their original mode. Seeds saved before the catch-up fault existed had
 // bit 12 of their fault mask cleared, so they keep their original faults.
 var dstRegressionSeeds = []string{
+	// An unsolicited reply that failed the checkpoint at the tip rolled
+	// back to the tip itself, and the in-flight range requests above it
+	// were dropped while the FSM still leased their ranges, so a range
+	// stayed active with nothing requested.
+	"aa630564674cabc59bfa6ecc713c11e3ad49752ff2d4",
 	// An anchor reply past a catching-up peer's advertised height left
 	// the target stale, so discovery asked again for the span the reply
 	// went past, at once and for as long as the peer answered.

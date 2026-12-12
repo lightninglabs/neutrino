@@ -854,20 +854,28 @@ func (d *Driver) continueSerial(peerID string, finalHash Hash,
 
 // rewindTo moves the FSM back to node, a header on both the stored chain and
 // the one replacing it. The FSM drops every anchor above it except the
-// checkpoints, and stales the ranges above it. The in-flight discovery and
-// range requests that start above it are marked stale, since no reply to them
-// can match any more: a late honest answer is absorbed rather than left to
-// time out and cost the peer its connection.
+// checkpoints, and stales the ranges above it. The in-flight discovery requests
+// that start above it, and the range requests whose lease the FSM revoked, are
+// marked stale, since no reply to them can match any more: a late honest
+// answer is absorbed rather than left to time out and cost the peer its
+// connection. When node is already the committed tip, as after a checkpoint
+// rollback that stored nothing, every lease survives and so does its request.
 func (d *Driver) rewindTo(ctx context.Context, node headerlist.Node) {
 	height := uint32(node.Height)
 	d.advanceTip(ctx, height, node.Header.BlockHash())
 
-	dropped := d.session.DropRequestsAbove(
-		height, time.Now().Add(d.cfg.RequestTimeout()),
+	staleUntil := time.Now().Add(d.cfg.RequestTimeout())
+	dropped := d.session.DropAnchorsAbove(height, staleUntil)
+	revoked, err := d.runtime.controller.DropRevokedRanges(
+		ctx, staleUntil,
 	)
-	if dropped > 0 {
-		log.Debugf("headersync dropped %d requests above height %d",
-			dropped, height)
+	if err != nil {
+		log.Warnf("headersync unable to drop revoked range "+
+			"requests: %v", err)
+	}
+	if dropped+revoked > 0 {
+		log.Debugf("headersync dropped %d requests after rewind to "+
+			"height %d", dropped+revoked, height)
 	}
 }
 
