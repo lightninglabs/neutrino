@@ -243,11 +243,10 @@ func (b *blockManager) handleHeaderSyncTimeoutMsg(peers *list.List,
 	// cooldown wake and the tip probe would then never start one.
 	b.headerSyncTimer = nil
 
-	if b.SyncPeer() != msg.peer {
-		return
-	}
-
-	if b.BlockHeadersSynced() {
+	// The driver handles a missed deadline of the sync peer while headers
+	// are not synced. Any other lost request may be one an inv drew.
+	if b.SyncPeer() != msg.peer || b.BlockHeadersSynced() {
+		b.reaskAnnounced(peers, msg.peer)
 		return
 	}
 

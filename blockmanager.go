@@ -296,7 +296,11 @@ type blockManager struct { // nolint:maligned
 	quitCtx    context.Context
 	quitCancel context.CancelFunc
 
-	lastRequested chainhash.Hash
+	// announced is the getheaders the last block inv drew. Invs of the
+	// same block from other peers draw no second request while it is in
+	// flight, and if it is lost, another peer that announced the block is
+	// asked instead.
+	announced announcedRequest
 
 	headerSyncTimeout time.Duration
 
@@ -700,6 +704,10 @@ func (b *blockManager) handleDonePeerMsg(peers *list.List, sp *ServerPeer) {
 	delete(b.headerNoProgress, sp)
 
 	log.Infof("Lost peer %s", sp)
+
+	// Ask before the driver reacts to the loss, so a sync restart that
+	// follows arms its own deadline last.
+	b.reaskAnnounced(peers, sp)
 
 	// The driver abandons the peer's requests and decides what the loss
 	// means: a lost sync peer starts sync over, a lost worker carries on.
