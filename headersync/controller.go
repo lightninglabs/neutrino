@@ -176,6 +176,47 @@ func (c *Controller) AdvanceCommittedTip(ctx context.Context,
 	return c.PruneRetiredStaging(ctx)
 }
 
+// DropRevokedRanges stops every in-flight range request whose lease the FSM
+// no longer holds for the requesting peer, marks each stale until staleUntil,
+// and returns how many it dropped. A rewind revokes the leases above the new
+// tip, and a late answer to one of them is absorbed rather than staged. A
+// request whose lease survived stays in flight: dropping it as well left the
+// FSM range active with nothing requested, so its owner was never asked again
+// and ordered commit stopped at it.
+func (c *Controller) DropRevokedRanges(ctx context.Context,
+	staleUntil time.Time) (int, error) {
+
+	if c == nil || c.manager == nil || c.session == nil {
+		return 0, nil
+	}
+
+	var dropped int
+	for peerID, request := range c.session.rangeRequests {
+		assignment := request.Assignment
+		rng, ok, err := c.manager.SnapshotRange(
+			ctx, assignment.RangeID,
+		)
+		if err != nil {
+			return dropped, err
+		}
+		if ok && rng.State == RangeActive &&
+			rng.OwnerPeer == peerID &&
+			rng.LeaseEpoch == assignment.LeaseEpoch {
+
+			continue
+		}
+
+		c.session.FinishRange(peerID)
+		c.session.MarkStale(peerID, StaleRequest{
+			Assignment: assignment,
+			ExpiresAt:  staleUntil,
+		})
+		dropped++
+	}
+
+	return dropped, nil
+}
+
 // PruneRetiredStaging drops staged payloads whose range the FSM no longer
 // treats as staged. A range can leave the staged state without its payload
 // being deleted when the durable tip moves outside the staged commit path, or
