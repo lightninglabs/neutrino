@@ -296,7 +296,11 @@ type blockManager struct { // nolint:maligned
 	quitCtx    context.Context
 	quitCancel context.CancelFunc
 
-	lastRequested chainhash.Hash
+	// announced is the getheaders the last block inv drew. Invs of the
+	// same block from other peers draw no second request while it is in
+	// flight, and if it is lost, another peer that announced the block is
+	// asked instead.
+	announced announcedRequest
 
 	headerSyncTimeout time.Duration
 
@@ -315,6 +319,18 @@ type blockManager struct { // nolint:maligned
 
 	headerTipProbeTimer *time.Timer
 	headerTipProbeID    uint64
+
+	// headerTipProbePeer is the peer the last tip probe asked. The next
+	// probe asks the candidate after it, so that probes rotate across
+	// every candidate.
+	headerTipProbePeer *ServerPeer
+
+	// headerNoProgress records, for each candidate whose serial reply was
+	// empty while it advertised more than our tip, the tip and advertised
+	// heights at that reply. startSync passes over such a peer until one
+	// of the two heights moves, so a set of peers that all answer empty
+	// stays in the candidate list without being asked in a loop.
+	headerNoProgress map[*ServerPeer]noProgressMark
 
 	headerSyncBootstrapFirstSeen time.Time
 	headerSyncBootstrapTimer     *time.Timer
@@ -685,7 +701,13 @@ func (b *blockManager) handleDonePeerMsg(peers *list.List, sp *ServerPeer) {
 		}
 	}
 
+	delete(b.headerNoProgress, sp)
+
 	log.Infof("Lost peer %s", sp)
+
+	// Ask before the driver reacts to the loss, so a sync restart that
+	// follows arms its own deadline last.
+	b.reaskAnnounced(peers, sp)
 
 	// The driver abandons the peer's requests and decides what the loss
 	// means: a lost sync peer starts sync over, a lost worker carries on.
@@ -892,14 +914,31 @@ func (b *blockManager) armHeaderSyncTimeout(peer *ServerPeer,
 	})
 }
 
+// noProgressMark is the tip height and the peer's advertised height when a
+// sync peer last answered a serial request with no headers.
+type noProgressMark struct {
+	tip        uint32
+	advertised int32
+}
+
+// skipNoProgressPeer reports whether a peer answered empty at the current tip
+// without advertising anything new since.
+func (b *blockManager) skipNoProgressPeer(sp *ServerPeer, tip uint32) bool {
+	mark, ok := b.headerNoProgress[sp]
+
+	return ok && mark.tip == tip && mark.advertised == sp.LastBlock()
+}
+
 // handleNoProgressReply settles an empty serial reply. From a peer that is
 // not the sync peer it means nothing. From the sync peer it answers the
 // request: if the peer advertises nothing past our tip, sync is done and the
 // deadline is disarmed. If it advertises more but sent none, it cannot serve
-// us from our locator. It is not punished, since it did answer, but it stops
-// being the sync peer and a candidate, so startSync moves on rather than asking
-// it again forever. Keeping it while disarming the deadline would leave sync
-// with no request and no timer until the peer disconnected.
+// us from our locator yet. It is not punished, since it did answer, and it
+// stays a candidate: Bitcoin Core answers this way for most of its initial
+// block download, and announces nothing once past it. It stops being the sync
+// peer, and startSync passes over it until our tip or its advertised height
+// moves, so a set of peers that all answer empty is not asked in a loop. The
+// tip probe asks each of them again in turn.
 func (b *blockManager) handleNoProgressReply(peers *list.List,
 	peer *ServerPeer) {
 
@@ -920,26 +959,19 @@ func (b *blockManager) handleNoProgressReply(peers *list.List,
 		return
 	}
 
-	b.setSyncPeer(nil)
-
-	// The last candidate stays in the list, so the tip probe can ask it
-	// again. Bitcoin Core answers with nothing while its active chain has
-	// less than the minimum chain work, which covers most of its initial
-	// block download, and it announces nothing once past it either.
-	// Choosing a new sync peer now would only pick it again.
-	if peers.Len() == 1 {
-		log.Debugf("Sync peer %s advertises height %d but sent no "+
-			"headers past %d; asking it again later",
-			peer.Addr(), peer.LastBlock(), height)
-
-		return
-	}
-
 	log.Infof("Sync peer %s advertises height %d but sent no headers "+
-		"past %d; selecting a new sync peer", peer.Addr(),
+		"past %d; trying another sync peer", peer.Addr(),
 		peer.LastBlock(), height)
 
-	removeSyncCandidate(peers, peer)
+	if b.headerNoProgress == nil {
+		b.headerNoProgress = make(map[*ServerPeer]noProgressMark)
+	}
+	b.headerNoProgress[peer] = noProgressMark{
+		tip:        height,
+		advertised: peer.LastBlock(),
+	}
+
+	b.setSyncPeer(nil)
 	b.startSync(peers)
 }
 
@@ -1060,6 +1092,12 @@ func (b *blockManager) startSync(peers *list.List) {
 		// advertised may be stale, as it is for a peer that is itself
 		// still syncing, and probeHeaderTip asks it again later.
 		if sp.LastBlock() < int32(bestHeight) {
+			continue
+		}
+
+		// A peer that answered empty at this tip is left to the tip
+		// probe until it advertises more.
+		if b.skipNoProgressPeer(sp, bestHeight) {
 			continue
 		}
 

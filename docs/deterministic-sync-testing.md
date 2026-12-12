@@ -245,7 +245,7 @@ what existing seeds decode to; check the regression corpus when adding one.
 | 4 | stall (odd `sub` only) | Stall: reply on one slot, mark the others stalled, sleep 2 s. Otherwise sleep 1 to 16 ms |
 | 5 | churn | Disconnect the slot's peer |
 | 6 | churn | Connect a peer in an empty slot |
-| 7 | block | Toggle blocked outbound sends for the slot's peer |
+| 7 | ignore (odd `sub`), else block | Toggle a peer that drops its requests, or toggle blocked outbound sends for the slot's peer |
 | 8 | store | Arm a store fault: down, ack lost, or torn; repeating a mode clears it |
 | 9 | none | Unused, so that saved seeds keep their meaning |
 | 10, 11 | byzantine | Faulty reply: corrupt, partial, empty, overlong, reordered, fork, stale timestamp, wrong difficulty, gapped, or unsolicited |
@@ -275,6 +275,28 @@ message until they serve `dstMinWorkHeight` (9), while the height they
 advertised is above our tip. Bitcoin Core does this while its active chain has
 less than the minimum chain work. Production must neither punish these peers
 nor forget them.
+
+The inv announcement fault (`dstFaultInvAnnounce`, bit 14) changes how the
+tip phase announces a new block. Bitcoin Core sends a headers announcement
+only to a peer that sent `sendheaders`, which neutrino never does, so every
+announcement it sends us is an inv that names only its new tip. With the
+fault on, every connected peer sends that inv, in an order the seed picks,
+and no peer's advertised height changes. With churn also on, the first
+announcer may be evicted after every peer announced and before it answers.
+
+The ignore fault (`dstFaultIgnore`, bit 15) lets a peer drop getheaders
+requests without a reply and stay connected, as Core does while it imports
+or reindexes blocks, and as releases before v24 did for the whole of initial
+block download. Odd-`sub` values of op 7 toggle it for the slot's peer when
+the fault is on; with it off, every op 7 value blocks as before. With the
+minimum-work fault, peers below the minimum chain work drop requests instead
+of answering with an empty message. Unlike a stall, no late reply comes, so
+only a production deadline moves the work on. Seeds saved before bits 14 and
+15 existed had both cleared, so they keep their original faults.
+
+[dst-core-peer-audit.md](dst-core-peer-audit.md) lists each way Core answers
+header sync with nothing, a partial reply, a delay or a disconnect, and which
+fault models it.
 
 The harness disconnects a peer that production drops from its candidate list,
 as a server does after a failed send. A peer that only stops being a sync
@@ -313,8 +335,8 @@ the test inbox, that no range is active, and that no commit retry is armed.
 
 The heal phase removes faults without hiding the bugs they caused:
 
-- **Faults off.** The store returns to normal, and blocked sends are
-  cleared.
+- **Faults off.** The store returns to normal, and blocked sends and
+  ignoring peers are cleared.
 - **Only empty slots are refilled.** A faulted peer that is still connected
   stays connected. Replacing it would run the done-peer reset, which restarts
   sync and would hide a stall the peer left behind.
@@ -330,7 +352,8 @@ path, the chain store rollback, and the block notifications. With the
 catch-up fault enabled, production follows only its sync peer, so the
 invariant checker also accepts headers on the previous chain until a peer
 is next asked, and peers reply up to the wire limit rather than
-`dstRangeCap`.
+`dstRangeCap`. The same holds with the inv announcement fault, since an inv
+names only the new tip and the branch arrives in a reply.
 
 ## Fault injection points
 
@@ -351,7 +374,7 @@ flowchart LR
         life["newPeerMsg, donePeerMsg,<br/>Stop, newBlockManager"]
         rtt["Runtime.UpdatePeerRTT"]
     end
-    ops -- "op 7 block" --> send
+    ops -- "op 7 block, ignore" --> send
     ops -- "ops 3, 4, 10, 11" --> queue
     ops -- "op 8 store" --> write
     ops -- "ops 5, 6, 12, 13" --> life

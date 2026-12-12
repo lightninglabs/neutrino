@@ -308,16 +308,13 @@ func (s *Session) AnchorActive(peerID string) bool {
 	return ok
 }
 
-// DropRequestsAbove stops every in-flight discovery and range request that
-// starts above height, marks each stale until staleUntil, and returns how
-// many it dropped. It is used once the chain above height was replaced: the
-// headers those requests start from are gone, so no reply to them can match,
-// and a late answer is absorbed instead of being read against the new tip.
-// A request that starts at or below height still matches its reply, and the
-// reply path finds its range stale.
-func (s *Session) DropRequestsAbove(height uint32,
-	staleUntil time.Time) int {
-
+// DropAnchorsAbove stops every in-flight discovery request that starts above
+// height, marks each stale until staleUntil, and returns how many it dropped.
+// It is used once the chain above height was replaced: the headers those
+// requests start from are gone, so no reply to them can match, and a late
+// answer is absorbed instead of being read against the new tip. Range requests
+// are left to the controller, which drops those whose lease the FSM revoked.
+func (s *Session) DropAnchorsAbove(height uint32, staleUntil time.Time) int {
 	var dropped int
 	for peerID, request := range s.anchorRequests {
 		if request.StartHeight <= height {
@@ -326,18 +323,6 @@ func (s *Session) DropRequestsAbove(height uint32,
 
 		s.FinishAnchor(peerID)
 		s.MarkStale(peerID, staleAnchor(peerID, request, staleUntil))
-		dropped++
-	}
-	for peerID, request := range s.rangeRequests {
-		if request.Assignment.StartHeight <= height {
-			continue
-		}
-
-		s.FinishRange(peerID)
-		s.MarkStale(peerID, StaleRequest{
-			Assignment: request.Assignment,
-			ExpiresAt:  staleUntil,
-		})
 		dropped++
 	}
 

@@ -175,6 +175,24 @@ const (
 	// connect time is still above our tip. It applies only together with
 	// dstFaultCatchUp.
 	dstFaultMinWork
+
+	// dstFaultInvAnnounce makes the peers announce a new tip the way
+	// Bitcoin Core announces one to neutrino: an inv naming only the new
+	// tip, from every connected peer. Core sends a headers announcement
+	// only to a peer that sent sendheaders, which neutrino never does, so
+	// it falls back to an inv of its tip (SendMessages in
+	// net_processing.cpp). Without this fault the tip phase announces with
+	// a headers message, as a btcd peer told to send headers would.
+	dstFaultInvAnnounce
+
+	// dstFaultIgnore lets a peer drop getheaders requests without a
+	// reply and without disconnecting, as Bitcoin Core does while it
+	// imports or reindexes blocks, and as releases before v24 did for the
+	// whole of initial block download. A peer drops each request it would
+	// answer while it ignores, so no late reply ever comes. With
+	// dstFaultMinWork, a peer below the minimum chain work drops requests
+	// instead of answering with an empty headers message.
+	dstFaultIgnore
 )
 
 const (
@@ -230,6 +248,12 @@ type dstHeaderRequest struct {
 	stop  uint32
 	// stopKnown is false for discovery requests with a zero stop hash.
 	stopKnown bool
+
+	// chain is the chain the peer resolved the request against. A peer
+	// reads the locator and the headers it returns from one chain, so a
+	// reply that arrives after the peers moved to another chain still
+	// comes from the chain the peer had when it took the request.
+	chain []*wire.BlockHeader
 }
 
 // dstHeaderTransport models each connection's outbound getheaders queue. A peer
@@ -242,9 +266,12 @@ type dstHeaderTransport struct {
 
 	queued  []dstHeaderRequest
 	blocked map[string]bool
-	cap     uint32
-	best    uint32
-	sent    int
+
+	// ignoring holds the peers that drop requests instead of answering.
+	ignoring map[string]bool
+	cap      uint32
+	best     uint32
+	sent     int
 }
 
 // SendGetHeaders queues a request in the peer's single outbound slot. A
@@ -294,6 +321,7 @@ func (d *dstHeaderTransport) SendGetHeaders(peer *ServerPeer,
 	}
 	d.queued = append(d.queued, dstHeaderRequest{
 		peer: peer, start: start, stop: end, stopKnown: stopKnown,
+		chain: d.chain,
 	})
 	d.sent++
 	return nil
@@ -604,10 +632,11 @@ func (d *dstRun) build() {
 
 	if d.transport == nil {
 		d.transport = &dstHeaderTransport{
-			chain:   dstChains().honest,
-			blocked: make(map[string]bool),
-			cap:     dstWireCap,
-			best:    dstChainHeight,
+			chain:    dstChains().honest,
+			blocked:  make(map[string]bool),
+			ignoring: make(map[string]bool),
+			cap:      dstWireCap,
+			best:     dstChainHeight,
 		}
 		if d.cfg.mode.discovery() {
 			d.transport.cap = dstRangeCap
@@ -687,6 +716,7 @@ func (d *dstRun) disconnect(slot int) {
 	d.current[slot] = nil
 	d.transport.take(peer)
 	delete(d.transport.blocked, peer.Addr())
+	delete(d.transport.ignoring, peer.Addr())
 	d.handle(&donePeerMsg{peer: peer})
 }
 
@@ -909,14 +939,41 @@ func (d *dstRun) reply(slot int, kind dstReplyKind) bool {
 	if !ok {
 		return false
 	}
+
+	// A peer that ignores requests drops this one for good. It stays
+	// connected and sends nothing, so only a production deadline can
+	// move the request's work to another peer.
+	if d.ignores(peer) {
+		d.fault(peer, "ignore")
+		d.steps = append(d.steps, fmt.Sprintf("ignore slot=%d %d..%d",
+			slot, request.start, request.stop))
+		return true
+	}
 	if kind != dstReplyHonest {
 		d.fault(peer, kind.String())
+	}
+
+	// Policy gap: a reply the peer resolved against a chain the peers
+	// have since left, such as one taken before a reorg we learned of
+	// from another peer, may not connect to our tip, or may connect as a
+	// branch with less work. Production disconnects the sender of either,
+	// where Bitcoin Core answers the first with a getheaders and stores
+	// the second without penalty. Until that changes, such a reply makes
+	// its sender eligible for a disconnect, and the run records it.
+	headers := d.answer(request, kind)
+	if kind == dstReplyHonest &&
+		!dstMatchesChain(headers.Headers, d.transport.chain,
+			request.start) {
+
+		d.fault(peer, "stale_chain")
+		d.steps = append(d.steps, fmt.Sprintf("stale_chain slot=%d",
+			slot))
 	}
 	log.Debugf("dst reply slot=%d %d..%d %s", slot, request.start,
 		request.stop, kind)
 	d.steps = append(d.steps, fmt.Sprintf("reply slot=%d %d..%d %s",
 		slot, request.start, request.stop, kind))
-	d.last[slot] = &headersMsg{peer: peer, headers: d.answer(request, kind)}
+	d.last[slot] = &headersMsg{peer: peer, headers: headers}
 	d.deliver(d.last[slot])
 	return true
 }
@@ -930,7 +987,7 @@ func (d *dstRun) answer(request dstHeaderRequest,
 	}
 
 	fixture := dstChains()
-	chain := d.transport.chain
+	chain := request.chain
 	headers := chain[request.start+1 : request.stop+1]
 	if request.start < dstChainHeight {
 		count := int(request.stop - request.start)
@@ -1018,6 +1075,16 @@ func (d *dstRun) belowMinWork() bool {
 		d.transport.best < dstMinWorkHeight
 }
 
+// ignores reports whether peer drops its requests: it was told to, or it
+// is below the minimum chain work and behaves like a release before v24.
+func (d *dstRun) ignores(peer *ServerPeer) bool {
+	if !d.enabled(dstFaultIgnore) {
+		return false
+	}
+
+	return d.transport.ignoring[peer.Addr()] || d.belowMinWork()
+}
+
 // catchUp grows the chain the peers serve to height, without announcing it
 // and without changing the height any peer advertised.
 func (d *dstRun) catchUp(height uint32) {
@@ -1087,6 +1154,18 @@ func (d *dstRun) step(value byte) {
 	case op == 6 && d.enabled(dstFaultChurn):
 		if d.current[slot] == nil {
 			d.connect(slot)
+		}
+
+	// Half of the op 7 values toggle an ignoring peer when that fault is
+	// on. With it off, every op 7 value still blocks as before, so saved
+	// seeds keep their ops.
+	case op == 7 && d.enabled(dstFaultIgnore) && sub%2 == 1:
+		if peer := d.current[slot]; peer != nil {
+			id := peer.Addr()
+			d.transport.ignoring[id] = !d.transport.ignoring[id]
+			d.fault(peer, "ignore")
+			label += fmt.Sprintf(" ignore=%v",
+				d.transport.ignoring[id])
 		}
 
 	case op == 7 && d.enabled(dstFaultBlock):
@@ -1174,6 +1253,7 @@ func (d *dstRun) restart() {
 	d.restarts++
 	d.transport.queued = nil
 	clear(d.transport.blocked)
+	clear(d.transport.ignoring)
 	d.peers = list.New()
 	old := d.current
 	d.current = [dstPeerSlots]*ServerPeer{}
@@ -1255,6 +1335,7 @@ func (d *dstRun) heal() {
 	d.inv.prog.on = false
 	d.store.mode = dstStoreOK
 	clear(d.transport.blocked)
+	clear(d.transport.ignoring)
 
 	// Only empty slots get a fresh peer. Replacing a faulted peer that is
 	// still connected would run the done-peer path, which resets the
@@ -1334,13 +1415,20 @@ func (d *dstRun) tipPhase() {
 		// announcement, and a real peer replies with up to the wire
 		// limit, so the discovery modes' cap, which only exists to
 		// split sync into several spans, would cut the reorg short.
-		if d.catchingUp() {
+		// An inv names only the new tip, so the same holds when the
+		// peers announce by inv.
+		if d.catchingUp() || d.enabled(dstFaultInvAnnounce) {
 			d.inv.orphaned = d.transport.chain
 			d.transport.cap = dstWireCap
 		}
 		d.transport.chain = chain
 		d.transport.best = best
 		d.target = best
+		if d.enabled(dstFaultInvAnnounce) {
+			d.announceInv(chain[best].BlockHash())
+			d.heal()
+			return
+		}
 		for _, peer := range d.current {
 			if peer != nil {
 				peer.UpdateLastBlockHeight(int32(best))
@@ -1365,9 +1453,13 @@ func (d *dstRun) tipPhase() {
 		d.heal()
 	}
 
-	// Extend the honest chain by announcing the new blocks.
+	// Extend the honest chain by announcing the new blocks. The node
+	// must reach the new tip before the next announcement, which would
+	// otherwise draw a fresh request and hide one that was lost.
 	announce(fixture.honest, dstChainHeight+1)
 	d.check("tip_extended")
+	require.NoError(d.t, d.quiescent(),
+		"tip extension did not complete\n%s", d.describe())
 
 	// A branch forking below the last checkpoint must be refused; above
 	// it, the heavier branch must win.
@@ -1375,6 +1467,47 @@ func (d *dstRun) tipPhase() {
 		d.inv.reorg = true
 		announce(fixture.reorg, dstReorgFork+1)
 		d.check("reorged")
+	}
+}
+
+// announceInv announces tip as Bitcoin Core announces a block to a peer that
+// never sent sendheaders: every connected peer sends an inv naming only the
+// tip, in an order the seed picks. The inv carries no height, so no peer's
+// advertised height changes. With churn on, the first peer to announce may be
+// evicted once every peer announced, before it answers, as Core evicts
+// inbound light clients first. Core peers announce a block within moments of
+// each other, so the other invs arrive while the first request is in flight.
+func (d *dstRun) announceInv(tip chainhash.Hash) {
+	d.t.Helper()
+	for slot := range d.current {
+		if d.current[slot] == nil {
+			d.connect(slot)
+		}
+	}
+	d.pump()
+
+	slots := d.rng.Perm(dstPeerSlots)
+	for _, slot := range slots {
+		peer := d.current[slot]
+		if peer == nil {
+			continue
+		}
+		inv := wire.NewMsgInv()
+		require.NoError(d.t, inv.AddInvVect(
+			wire.NewInvVect(wire.InvTypeBlock, &tip),
+		))
+		d.steps = append(d.steps, fmt.Sprintf("inv slot=%d", slot))
+		d.bm.QueueInv(inv, peer)
+		d.pump()
+	}
+	first := slots[0]
+	if d.enabled(dstFaultChurn) && d.rng.IntN(2) == 0 &&
+		d.current[first] != nil {
+
+		d.fault(d.current[first], "churn")
+		d.steps = append(d.steps, fmt.Sprintf("evict slot=%d", first))
+		d.disconnect(first)
+		d.pump()
 	}
 }
 
@@ -1490,27 +1623,43 @@ func runHeaderTransportDST(t *testing.T, script []byte) dstSnapshot {
 // by running it twice.
 var dstCorpus = [][]byte{
 	{}, {0, 0, 0, 20, 10, 0}, {0, 0, 0, 0, 1}, {0, 0, 0, 4 + 16},
-	{0, 255, 239, 133}, {0, 255, 239, 5, 6}, {0, 255, 239, 7, 4 + 16},
-	{0, 255, 239, 10}, {0, 255, 239, 11},
-	{0, 255, 239, 8, 20, 10, 0, 8},
-	{0, 255, 239, 20, 21, 4 + 16, 5, 6},
-	{1, 255, 239, 0, 1, 2, 15},
-	{2, 255, 239, 0, 1, 2, 15},
-	{3, 255, 239, 0, 1, 2, 15},
-	{4, 255, 239, 0, 1, 2, 15},
-	{3, 255, 239, 10 + 5*16, 0, 1, 2},
-	{4, 255, 239, 10 + 5*16, 0, 1, 2},
-	{2, 255, 239, 11, 10 + 6*16, 0, 1},
-	{1, 255, 239, 8 + 16, 15, 15},
-	{0, 255, 239, 8 + 32, 15, 15},
-	{1, 255, 239, 9, 15, 15}, {1, 255, 239, 9 + 16*4, 15},
-	{1, 255, 239, 12, 0, 15}, {3, 255, 239, 0, 12, 15},
-	{1, 255, 239, 0, 13}, {3, 255, 239, 14, 14 + 16, 15},
+	{0, 255, 47, 133}, {0, 255, 47, 5, 6}, {0, 255, 47, 7, 4 + 16},
+	{0, 255, 47, 10}, {0, 255, 47, 11},
+	{0, 255, 47, 8, 20, 10, 0, 8},
+	{0, 255, 47, 20, 21, 4 + 16, 5, 6},
+	{1, 255, 47, 0, 1, 2, 15},
+	{2, 255, 47, 0, 1, 2, 15},
+	{3, 255, 47, 0, 1, 2, 15},
+	{4, 255, 47, 0, 1, 2, 15},
+	{3, 255, 47, 10 + 5*16, 0, 1, 2},
+	{4, 255, 47, 10 + 5*16, 0, 1, 2},
+	{2, 255, 47, 11, 10 + 6*16, 0, 1},
+	{1, 255, 47, 8 + 16, 15, 15},
+	{0, 255, 47, 8 + 32, 15, 15},
+	{1, 255, 47, 9, 15, 15}, {1, 255, 47, 9 + 16*4, 15},
+	{1, 255, 47, 12, 0, 15}, {3, 255, 47, 0, 12, 15},
+	{1, 255, 47, 0, 13}, {3, 255, 47, 14, 14 + 16, 15},
 
 	// A peer forks one block below the checkpoint the tip sits on, in
 	// the serial and a checkpointed multi-peer mode.
 	{0x0f, 0x00, 0x08, 0, 1, 2, 9, 9 + 16, 9 + 32, 0, 1, 2},
 	{0, 0x00, 0x08, 0, 1, 2, 9, 9 + 16, 9 + 32, 0, 1, 2},
+
+	// Peers announce the new tip only by an inv, as Bitcoin Core does to
+	// a peer that never sent sendheaders, in every mode.
+	{0, 0x00, 0x44, 0, 1, 2, 15}, {1, 0x00, 0x44, 0, 1, 2, 15},
+	{2, 0x00, 0x44, 15, 15}, {3, 0x00, 0x44, 15, 15},
+	{4, 0x00, 0x44, 15, 15}, {0x0f, 0x00, 0x44, 0, 1, 2, 15},
+
+	// A peer drops requests without a reply, as Bitcoin Core does while
+	// it reindexes, and peers below the minimum chain work drop them as
+	// releases before v24 did during initial block download.
+	{1, 0x00, 0x80, 7 + 48, 0, 1, 2, 15, 15},
+	{3, 0x00, 0x80, 7 + 64, 15, 15, 15},
+	{0x0f, 0x00, 0x80, 7 + 80, 0, 1, 2, 15},
+	{1, 0x00, 0xb0, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15},
+	{3, 0x00, 0xb0, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15},
+	{0x0f, 0x00, 0xb0, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15},
 }
 
 // dstRegressionSeeds are swarm seeds that found bugs, in hex. Each one is
@@ -1518,119 +1667,125 @@ var dstCorpus = [][]byte{
 // before the serial mode existed whose first byte ended in 0xf were
 // re-encoded to a first byte with the same remainder mod five, so they keep
 // their original mode. Seeds saved before the catch-up fault existed had
-// bit 12 of their fault mask cleared, so they keep their original faults.
-// Seeds with the block fault that were found while a blocked send returned an
-// error now have the send accepted and dropped, since production's send
-// cannot fail. They decode to the same ops and now exercise the request
-// deadline instead.
+// bit 12 of their fault mask cleared, and seeds saved before the inv and
+// ignore faults existed had bits 14 and 15 cleared, so they keep their
+// original faults. Seeds with the block fault that were found while a blocked
+// send returned an error now have the send accepted and dropped, since
+// production's send cannot fail. They decode to the same ops and now exercise
+// the request deadline instead.
 var dstRegressionSeeds = []string{
+	// An unsolicited reply that failed the checkpoint at the tip rolled
+	// back to the tip itself, and the in-flight range requests above it
+	// were dropped while the FSM still leased their ranges, so a range
+	// stayed active with nothing requested.
+	"aa630564674cabc59bfa6ecc713c11e3ad49752ff2d4",
 	// An anchor reply past a catching-up peer's advertised height left
 	// the target stale, so discovery asked again for the span the reply
 	// went past, at once and for as long as the peer answered.
 	"adb73d0fc9e67baa36f398cc44c54495289ce898",
 	"6c531438f254a5c8cbe469b462bd4de12919b539d9600530d59eb81f3aa1",
 	// Ambiguous commit stall, B2 ban, torn write in frontier discovery.
-	"01ffef180f0f", "00ffef280f0f", "03ffef000c0f",
+	"01ff2f180f0f", "00ff2f280f0f", "03ff2f000c0f",
 	// F12 sticky rejection and F11 discovery livelock.
-	"3141200b3030", "f477e208201c96081121373b6cafd5cc2f",
+	"3141200b3030", "f4772208201c96081121373b6cafd5cc2f",
 	"5479061c102b44973f909820a050fd3e8a5e6804bcf7de019326",
 	// Staged leaks after serial writes and below-tip staging.
 	"40732f9e5a32e68ede3bca6f1c12489bf5098721c492ae923a196503",
-	"f4394d762a43ac360572c13572e5441c614e0973842cdf34b27ccb7ac94e08",
+	"f4390d762a43ac360572c13572e5441c614e0973842cdf34b27ccb7ac94e08",
 	// Overlap abort in anchor discovery.
-	"3465cc0de558c6aa",
+	"34650c0de558c6aa",
 	// Serial path cache and tip consistency.
-	"4a1de7e96a0717c39ab32fbf0d1277596fb8b7a39d", "c4eb4a04faf7f3c5",
+	"4a1d27e96a0717c39ab32fbf0d1277596fb8b7a39d", "c4eb0a04faf7f3c5",
 	"0e1b043680dbd3cd07e0df85e4b36d6ac7f867a544f1d718fd25941b",
 	// F1 dispatch mirror calls that apply then fail, and the new-peer
 	// dispatch stall.
-	"7a6fa024c529a8e9abc0eb2e03b0b23f8c233fae580d45",
-	"05baceae8c60fb040cf599bcb6a96b9296187a1b84081bf190f7120a25c4d67ab2ca",
-	"4b68e926ec48d9f1cfc8d123e73b08af8001434a9e289865",
-	"66fa4297a69e52879dae65edd0af69832a418111e2d2e4a19d547675c48ccf4dbf",
-	"3c7b837a39a6f46f3021287c317877d3",
+	"7a6f2024c529a8e9abc0eb2e03b0b23f8c233fae580d45",
+	"05ba0eae8c60fb040cf599bcb6a96b9296187a1b84081bf190f7120a25c4d67ab2ca",
+	"4b682926ec48d9f1cfc8d123e73b08af8001434a9e289865",
+	"66fa0297a69e52879dae65edd0af69832a418111e2d2e4a19d547675c48ccf4dbf",
+	"3c7b037a39a6f46f3021287c317877d3",
 	// Reorg notification deadlock, FSM left behind after a failed serial
 	// write, retry after a failed serial write, and the stale next
 	// checkpoint that let a fork past three checkpoints.
-	"d77ba606ee817e1a5b31f65e4e6905ccf1855ce8db5a79de89bd96fa12e126530d45",
+	"d77b2606ee817e1a5b31f65e4e6905ccf1855ce8db5a79de89bd96fa12e126530d45",
 	"195120c67404a29dc585cb8637de9b98c333e983a88d92704c",
-	"ded4487caf9a7882f5425aeef6378aab1779baf98a6629f1bde352",
-	"7453a47a3d22a22f18b5abbffa735e7e8c81bf47ada842d000dc95854477",
+	"ded4087caf9a7882f5425aeef6378aab1779baf98a6629f1bde352",
+	"7453247a3d22a22f18b5abbffa735e7e8c81bf47ada842d000dc95854477",
 	// A node whose stored tip was orphaned while it was stopped, and an
 	// unvalidated anchor no honest peer knows. Both stalled discovery
 	// once peers answered an unknown locator from genesis, as real ones
 	// do. The rest are honest anchors wrongly rejected on a late reply
 	// by an earlier version of that fix.
-	"a2404eaa4967d3d63b2c1f8f",
-	"fdd0c9720864fe8207034484dd6ecc47a749f0568601faaba7",
-	"c5d9e9aaa15a68c3839f", "3a5f6c3f8a599ac6cddd2c6b3f728eb0",
-	"a8368874e9cb4b382946d1031a4ecdad98aef92d69d831e789614565745b",
-	"b33dea1f13589d746bc11da0229964490c921830bccf599f9e85",
-	"a8c943e4d6aa6ebf2144a151f8d195e642332e8483",
-	"5374afd8d312081b844a3ce304b2508f098f39d61e955055",
-	"7c1eac6cfea552a9f288ce98f4deaeb0b6467c30e44590e77fba433d3b",
+	"a2400eaa4967d3d63b2c1f8f",
+	"fdd009720864fe8207034484dd6ecc47a749f0568601faaba7",
+	"c5d929aaa15a68c3839f", "3a5f2c3f8a599ac6cddd2c6b3f728eb0",
+	"a8360874e9cb4b382946d1031a4ecdad98aef92d69d831e789614565745b",
+	"b33d2a1f13589d746bc11da0229964490c921830bccf599f9e85",
+	"a8c903e4d6aa6ebf2144a151f8d195e642332e8483",
+	"53742fd8d312081b844a3ce304b2508f098f39d61e955055",
+	"7c1e2c6cfea552a9f288ce98f4deaeb0b6467c30e44590e77fba433d3b",
 	// An unvalidated anchor no honest peer knows, two spans above the
 	// tip, and ranges leased from one. Peers answered from below the
 	// start, the reply was dropped, and each honest lessee timed out.
-	"627a80ca47b81c844965b35ba8b3e93a12b9dd4a", "57e3869a79cb901ba0c0",
-	"2569a4aa5a07db14680fee2bef3fdb1498f62e57436c5b61b7932cc925c00a3f",
+	"627a00ca47b81c844965b35ba8b3e93a12b9dd4a", "57e3069a79cb901ba0c0",
+	"256924aa5a07db14680fee2bef3fdb1498f62e57436c5b61b7932cc925c00a3f",
 	// A late discovery reply matched to a range from the same locator,
 	// and heal phases that lost peers mid-recovery.
-	"c549a8254d53ba71b6c1416f29523562a5",
-	"277d65d4a62964a270d68e72b3131be1f056dbf0",
-	"5efcc649b1dba97bb29b86658bf2a2bad9c4a9900330885243bf",
-	"2c32cc3e81d1e62029fc492b6b9029a02395adcd82d151cc",
+	"c54928254d53ba71b6c1416f29523562a5",
+	"277d25d4a62964a270d68e72b3131be1f056dbf0",
+	"5efc0649b1dba97bb29b86658bf2a2bad9c4a9900330885243bf",
+	"2c320c3e81d1e62029fc492b6b9029a02395adcd82d151cc",
 	// A corrupt discovery reply winning an anchor, a lagging peer asked
 	// for blocks it never had, and work queued above every peer's tip.
-	"81cbc61289d3bc6f773c1341504a585a1a1d6e1055bcad",
-	"44f9cd239f8f0c0caa711003bea0fe34e8ce7bd3aa3919ced732cf38cef0",
-	"17d1c2321aed3719ba5dda26f1eb1020cf00ffa933c8e3f193c7ba",
+	"81cb061289d3bc6f773c1341504a585a1a1d6e1055bcad",
+	"44f90d239f8f0c0caa711003bea0fe34e8ce7bd3aa3919ced732cf38cef0",
+	"17d102321aed3719ba5dda26f1eb1020cf00ffa933c8e3f193c7ba",
 	// A blocked peer whose cooldown expired with nothing to wake it.
 	"594a287c17b7ef352630f8133cea52e3f222a8451e7a1c1575c1b2",
-	"84594edd1aa359a3df8e520794782a7397b87325138fd79aeef7cdc3f5384d",
+	"84590edd1aa359a3df8e520794782a7397b87325138fd79aeef7cdc3f5384d",
 	// A reply judged against a range the serial writer already committed.
-	"1b66426e6b5a8ed82ea0095936fa89bca0430d",
+	"1b66026e6b5a8ed82ea0095936fa89bca0430d",
 	// Serial mode: a follow-up request to a non-sync peer cancelling the
 	// sync peer's deadline, and a failed follow-up send to the sync peer.
-	"8fc163f7bba5c713c3f4ceaafb8a912e6a8fc5d48377eff027b7",
-	"cfc8a87fa5b27e053a45c56ba6de82f71fa3bbd6",
+	"8fc123f7bba5c713c3f4ceaafb8a912e6a8fc5d48377eff027b7",
+	"cfc8287fa5b27e053a45c56ba6de82f71fa3bbd6",
 	// Serial mode: a sync peer answering empty kept the role with no
 	// request and no deadline.
-	"ff6240a6106ae838014c714ad54cff39b6ba0afdbaf2842424993232d5",
+	"ff6200a6106ae838014c714ad54cff39b6ba0afdbaf2842424993232d5",
 	// F12: honest reporters quarantined for conflicting with a liar's
 	// anchor. The policy now punishes neither side of a conflict.
-	"365de8fb129240283bd86bb9d9bd236a2a07925a7de7fb63f43bc24ea5d3f3156f",
-	"186441560b6e4831835530ec47fd115e2bf62f633452a7d0b5b732df4b9841",
-	"81ebc091c01b17af6d3e0c72789cd1ce752241dcbece886bc42072",
-	"d6eca0470bbf211a18da94056b57d4a729007a21f848",
+	"365d28fb129240283bd86bb9d9bd236a2a07925a7de7fb63f43bc24ea5d3f3156f",
+	"186401560b6e4831835530ec47fd115e2bf62f633452a7d0b5b732df4b9841",
+	"81eb0091c01b17af6d3e0c72789cd1ce752241dcbece886bc42072",
+	"d6ec20470bbf211a18da94056b57d4a729007a21f848",
 	// F13: honest repliers quarantined for failing the stop hash of a
 	// liar's unvalidated anchor.
-	"a7f3444afd06eb171b32511aa021d493a12ee6d5e92aa4ced9ef1e",
+	"a7f3044afd06eb171b32511aa021d493a12ee6d5e92aa4ced9ef1e",
 	"897c2d6193c399491bca7305ac2e994a47f0c52108ff434870",
-	"1275a4c81d77a6058ebb494bc4054ffdb9042c850787e3539057ab50a5a67fba8cfa",
-	"d0e1a09ffbe8d1b8b5c3faf3304ab6b2bc3ac87e74",
-	"8e7e6ccdcb27cc79c96a4d3e4da0e8957b82c4e527b0b91bfe81acbc8609e8",
-	"4ef1c21e83fb1beaea63",
-	"494d49b6faa77c5a69166c43d7c4f9a95b492cce8c09e5",
+	"127524c81d77a6058ebb494bc4054ffdb9042c850787e3539057ab50a5a67fba8cfa",
+	"d0e1209ffbe8d1b8b5c3faf3304ab6b2bc3ac87e74",
+	"8e7e2ccdcb27cc79c96a4d3e4da0e8957b82c4e527b0b91bfe81acbc8609e8",
+	"4ef1021e83fb1beaea63",
+	"494d09b6faa77c5a69166c43d7c4f9a95b492cce8c09e5",
 	// An empty reply to an earlier request, judged against a newer
 	// discovery request, quarantined an honest peer. The first of these
 	// failed on master too.
 	"5cc8047d4520b80a59bb255aab27",
-	"526ae4b9301b9ce31be95ec8c1",
-	"635cc7d19e3960ab1c58bf30ec24079684280b2005c6715b36a25804f03ec980",
+	"526a24b9301b9ce31be95ec8c1",
+	"635c07d19e3960ab1c58bf30ec24079684280b2005c6715b36a25804f03ec980",
 	// A cooldown wake during a serial request did not restart discovery,
 	// leaving the run at the start of a span. Both failed on master too.
-	"3b99a35246439b97826bf25fb7599ff9771bd7f35346",
-	"aecaa34c59bb103ea898c7c357d9aa5baff19fc3e6356ab43b37",
-	"95fa4afe7fd958e24d1739244c793b813bdb8e99335f",
-	"0e4fe9ec33eef329041c7327304be653c92991f37e6ef9",
+	"3b99235246439b97826bf25fb7599ff9771bd7f35346",
+	"aeca234c59bb103ea898c7c357d9aa5baff19fc3e6356ab43b37",
+	"95fa0afe7fd958e24d1739244c793b813bdb8e99335f",
+	"0e4f29ec33eef329041c7327304be653c92991f37e6ef9",
 	// Rejecting an anchor that another peer contradicts dropped an honest
 	// peer's discovery request from it, and the late reply was read
 	// against the tip and disconnected the peer.
 	"b17723de27092b2886d3863096beea",
 	// A range reply that forked below a checkpoint was judged on the
 	// serial path and lost, and nothing moved sync along afterwards.
-	"bfdb8fdefa88449e5975b1f4b9f715b9db",
+	"bfdb0fdefa88449e5975b1f4b9f715b9db",
 	// Peers that catch up without announcing: header sync stopped once
 	// the sync peer had nothing past the tip, or once every peer was
 	// behind it, and nothing asked again. One seed per mode the fault
@@ -1640,21 +1795,21 @@ var dstRegressionSeeds = []string{
 	"0f00100f0f0f0f0f0f0f0f0f0f",
 	// The same with every fault, where a serial deadline left set after
 	// it fired kept the tip probe from ever asking.
-	"04ffdf0001020f", "04ffdf5a000102",
+	"04ff1f0001020f", "04ff1f5a000102",
 	// A range owner was handed a discovery request on every sync restart
 	// before its range went out, so the range was never requested.
-	"9ad09afc9288e2aac08271cf45cd33a0ee2a7ee0c293",
+	"9ad01afc9288e2aac08271cf45cd33a0ee2a7ee0c293",
 	// Peers below the minimum chain work answer with nothing while
 	// advertising a height that covers the range. The empty reply was
 	// judged an invalid block and the honest peer quarantined.
 	"0100300f0f0f0f0f0f0f0f0f0f",
-	"06a9b92b806fa2143f4ffaba56a1b04340317ef5d453bb",
+	"06a9392b806fa2143f4ffaba56a1b04340317ef5d453bb",
 	// A catching-up peer leased a range past its own tip answered with
 	// the headers it had, and the short reply was judged an invalid
 	// block.
-	"ca275e837bd40d54acf8b56bb374e68544",
+	"ca271e837bd40d54acf8b56bb374e68544",
 	"52b51bd3c39a4c24d745c2b0b737cb45d6a50ae35af6df566e0e56e35a768ba3",
-	"d4749ab42673e42770d5a310ddbe56bd85b6e5b0e1579904923590398be63ef7",
+	"d4741ab42673e42770d5a310ddbe56bd85b6e5b0e1579904923590398be63ef7",
 	"709d1e733c449e5ba97f3d65ec6d66330e95b9aa47923a71dcd27281e7",
 
 	// The tip probe waited out a stalled peer's two minute cooldown
@@ -1662,7 +1817,14 @@ var dstRegressionSeeds = []string{
 	// bounded-progress monitor during the dwell, in a frontier1 and a
 	// serial run.
 	"a8f81c996b171db9d6700f70e025",
-	"5f18926bd6ac673220",
+	"5f18126bd6ac673220",
+
+	// Peers announce by inv, as Bitcoin Core does, and the first one to
+	// announce is evicted before it answers. The invs of the others came
+	// while its request was in flight and drew nothing, so the block was
+	// never fetched.
+	"7cfd6e22501ed3b6", "81a5ee9bbe5a402603d107e387c9",
+	"ae5e6c5c14623263918bf09c64d680b5302f5f8889b4d3894b2aa3ce",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.

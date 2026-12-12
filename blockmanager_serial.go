@@ -65,59 +65,103 @@ func (b *blockManager) handleInvMsg(imsg *invMsg) {
 	}
 
 	// If this is the sync peer or we're current, get the headers for the
-	// announced blocks and update the last announced block.
+	// announced blocks, unless a request for them is already in flight.
 	if lastBlock != -1 &&
-		(imsg.peer == b.SyncPeer() || b.BlockHeadersSynced()) {
+		(imsg.peer == b.SyncPeer() || b.BlockHeadersSynced()) &&
+		b.announced.hash != invVects[lastBlock].Hash {
 
-		lastEl := b.driver().Tip()
-		var lastHash chainhash.Hash
-		if lastEl != nil {
-			lastHash = lastEl.Header.BlockHash()
+		b.requestAnnounced(imsg.peer, invVects[lastBlock].Hash)
+	}
+}
+
+// announcedRequest is the getheaders a block inv drew: the announced block
+// and the peer it was asked of.
+type announcedRequest struct {
+	hash chainhash.Hash
+	peer *ServerPeer
+}
+
+// requestAnnounced asks peer for the headers up to the announced block hash,
+// unless it is our tip, and records the request. It reports whether a request
+// went out.
+func (b *blockManager) requestAnnounced(peer *ServerPeer,
+	hash chainhash.Hash) bool {
+
+	lastEl := b.driver().Tip()
+	if lastEl == nil {
+		return false
+	}
+	lastHash := lastEl.Header.BlockHash()
+	if lastHash == hash {
+		return false
+	}
+
+	// Make a locator starting from the latest known header we've
+	// processed, with the store's locator as backup.
+	locator := make(blockchain.BlockLocator, 0, wire.MaxBlockLocatorsPerMsg)
+	locator = append(locator, &lastHash)
+	knownLocator, err := b.cfg.BlockHeaders.LatestBlockLocator()
+	if err == nil {
+		locator = append(locator, knownLocator...)
+	}
+
+	_, startHeight, err := b.cfg.BlockHeaders.ChainTip()
+	if err != nil {
+		log.Warnf("Failed to get block header chain tip before "+
+			"requesting headers from peer %s: %s", peer.Addr(),
+			err)
+		return false
+	}
+
+	err = b.requestHeaders(peer, locator, &hash, startHeight)
+	if err != nil {
+		log.Warnf("Failed to send getheaders message to peer %s: %s",
+			peer.Addr(), err)
+		return false
+	}
+	b.announced = announcedRequest{hash: hash, peer: peer}
+
+	return true
+}
+
+// reaskAnnounced moves the request an inv drew from lost, a peer that left
+// or missed its deadline, to another peer that announced the same block. A
+// peer announces a block once, and the invs that came while the request was
+// in flight drew nothing, so no inv will ask for the block again. Without a
+// peer to ask, the record is cleared so the next inv of the block does.
+//
+// A node that is not current ignores invs from peers other than the sync
+// peer, and its sync path or tip probe fetches the block. Asking here then
+// would only replace the sync peer's serial deadline, so it does not.
+func (b *blockManager) reaskAnnounced(peers *list.List, lost *ServerPeer) {
+	if b.announced.peer != lost {
+		return
+	}
+	hash := b.announced.hash
+	b.announced = announcedRequest{}
+
+	if !b.BlockHeadersSynced() {
+		return
+	}
+
+	if _, err := b.cfg.BlockHeaders.HeightFromHash(&hash); err == nil {
+		return
+	}
+	for e := peers.Front(); e != nil; e = e.Next() {
+		sp, ok := e.Value.(*ServerPeer)
+		if !ok || sp == lost || peerDisconnected(sp) {
+			continue
+		}
+		last := sp.LastAnnouncedBlock()
+		if last == nil || *last != hash {
+			continue
 		}
 
-		// Only send getheaders if we don't already know about the last
-		// block hash being announced.
-		if lastHash != invVects[lastBlock].Hash && lastEl != nil &&
-			b.lastRequested != invVects[lastBlock].Hash {
-
-			// Make a locator starting from the latest known header
-			// we've processed.
-			locator := make(blockchain.BlockLocator, 0,
-				wire.MaxBlockLocatorsPerMsg)
-			locator = append(locator, &lastHash)
-
-			// Add locator from the database as backup.
-			store := b.cfg.BlockHeaders
-			knownLocator, err := store.LatestBlockLocator()
-			if err == nil {
-				locator = append(locator, knownLocator...)
-			}
-
-			// Get headers based on locator.
-			_, startHeight, err := b.cfg.BlockHeaders.ChainTip()
-			if err != nil {
-				log.Warnf(
-					"Failed to get block header chain "+
-						"tip "+
-						"before requesting headers "+
-						"from peer %s: "+
-						"%s",
-					imsg.peer.Addr(),
-					err,
-				)
-				return
-			}
-
-			err = b.requestHeaders(
-				imsg.peer, locator, &invVects[lastBlock].Hash,
-				startHeight,
-			)
-			if err != nil {
-				log.Warnf("Failed to send getheaders message "+
-					"to peer %s: %s", imsg.peer.Addr(), err)
-				return
-			}
-			b.lastRequested = invVects[lastBlock].Hash
+		log.Debugf("Asking peer %s for announced block %v after "+
+			"losing the request to %s", sp.Addr(), hash,
+			lost.Addr())
+		if b.requestAnnounced(sp, hash) {
+			return
 		}
 	}
 }

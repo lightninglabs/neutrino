@@ -636,3 +636,67 @@ func TestControllerReplanRangeAllocatesSessionID(t *testing.T) {
 	require.EqualValues(t, 2, result.ID)
 	require.EqualValues(t, 3, session.NextRangeID())
 }
+
+// TestControllerDropRevokedRanges checks that only the range requests whose
+// lease the FSM revoked are dropped and left stale. A rewind to the committed
+// tip itself revokes nothing, so every request stays in flight; dropping them
+// by height left their ranges active with nothing requested.
+func TestControllerDropRevokedRanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	manager := NewManager(newTestFSM())
+	manager.Start(ctx)
+	defer manager.Stop()
+
+	addManagerAnchor(t, ctx, manager, 0, 100)
+	addManagerAnchor(t, ctx, manager, 10, 110)
+	addManagerAnchor(t, ctx, manager, 20, 120)
+	for _, peer := range []string{"a", "b"} {
+		require.NoError(t, manager.AddPeer(ctx, PeerSnapshot{
+			ID:    peer,
+			State: PeerReady,
+		}))
+	}
+	mustManagerPlan(t, ctx, manager, 1, 0, 10)
+	mustManagerPlan(t, ctx, manager, 2, 10, 20)
+
+	session := NewSession()
+	for range 2 {
+		_, ok, err := manager.AssignNextQueuedRange(ctx)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	for _, peer := range []string{"a", "b"} {
+		assignment, ok, err := manager.StartPeerRange(ctx, peer)
+		require.NoError(t, err)
+		require.True(t, ok, peer)
+		session.TrackRange(peer, RangeRequest{Assignment: assignment})
+	}
+
+	controller := NewController(manager, session, DefaultConfig())
+	staleUntil := time.Now().Add(time.Minute)
+
+	// Rewinding to the committed tip revokes no lease.
+	require.NoError(t, controller.AdvanceCommittedTip(ctx, ChainPoint{
+		Height: 0, Hash: testHash(100),
+	}))
+	dropped, err := controller.DropRevokedRanges(ctx, staleUntil)
+	require.NoError(t, err)
+	require.Zero(t, dropped)
+	require.Equal(t, 2, session.ActiveRangeCount())
+
+	// Replacing the committed tip revokes every lease above it.
+	require.NoError(t, controller.AdvanceCommittedTip(ctx, ChainPoint{
+		Height: 0, Hash: testHash(200),
+	}))
+	dropped, err = controller.DropRevokedRanges(ctx, staleUntil)
+	require.NoError(t, err)
+	require.Equal(t, 2, dropped)
+	require.Zero(t, session.ActiveRangeCount())
+	for _, peer := range []string{"a", "b"} {
+		stale, ok := session.PopStale(peer)
+		require.True(t, ok, peer)
+		require.Equal(t, staleUntil, stale.ExpiresAt)
+	}
+}

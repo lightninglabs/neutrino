@@ -777,6 +777,105 @@ func TestHeaderTipProbeDuringCooldown(t *testing.T) {
 		"the probe's request must carry a deadline")
 }
 
+// TestHeaderSyncEmptyRepliesKeepCandidates checks that peers advertising more
+// than our tip that all answer with nothing stay sync candidates, and that
+// none is asked again in a loop. Every such peer but the last used to be
+// dropped from the candidate list while staying connected, so once the kept
+// one disconnected nothing asked the others until a new peer connected.
+func TestHeaderSyncEmptyRepliesKeepCandidates(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	bm.headerSyncTimeout = time.Hour
+	require.False(t, bm.BlockHeadersSynced())
+
+	first := newTestServerPeer(t, "127.0.0.1:8333", 100)
+	second := newTestServerPeer(t, "127.0.0.2:8333", 90)
+	peers := list.New()
+	peers.PushBack(first)
+	peers.PushBack(second)
+	bm.startSync(peers)
+	require.Equal(t, first, bm.SyncPeer())
+
+	empty := func(sp *ServerPeer) {
+		bm.handleHeadersMsgWithPeers(peers, &headersMsg{
+			peer: sp, headers: wire.NewMsgHeaders(),
+		})
+	}
+
+	// The first empty reply hands sync to the other peer, and the
+	// second leaves no sync peer rather than going back to the first.
+	empty(first)
+	require.Equal(t, second, bm.SyncPeer())
+	require.NotNil(t, bm.headerSyncTimer)
+
+	empty(second)
+	require.Nil(t, bm.SyncPeer(), "empty peers were asked in a loop")
+	require.Nil(t, bm.headerSyncTimer)
+	require.Equal(t, 2, peers.Len(),
+		"a peer that answered empty was dropped while connected")
+
+	// A new announcement from a peer that answered empty makes it a
+	// sync peer again.
+	first.UpdateLastBlockHeight(110)
+	bm.startSync(peers)
+	require.Equal(t, first, bm.SyncPeer())
+	empty(first)
+	require.Nil(t, bm.SyncPeer())
+
+	// With the other peer gone, the probe still has the first
+	// one to ask.
+	bm.handleDonePeerMsg(peers, second)
+	require.Equal(t, 1, peers.Len())
+	bm.probeHeaderTip(peers)
+	require.Equal(t, first, bm.SyncPeer(),
+		"the tip probe did not ask the remaining peer")
+	require.NotNil(t, bm.headerSyncTimer)
+}
+
+// TestHeaderTipProbeRotates checks that successive tip probes ask every
+// connected candidate in turn. The probe used to ask the peer advertising the
+// most each time, so with several peers still syncing it kept asking the same
+// one while another may have had the headers.
+func TestHeaderTipProbeRotates(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	bm.headerSyncTimeout = time.Hour
+	require.False(t, bm.BlockHeadersSynced())
+
+	peers := list.New()
+	for i, height := range []int32{100, 90, 80} {
+		addr := fmt.Sprintf("127.0.0.%d:8333", i+1)
+		peers.PushBack(newTestServerPeer(t, addr, height))
+	}
+
+	gone := newTestServerPeer(t, "127.0.0.4:8333", 120)
+	gone.Disconnect()
+	peers.PushBack(gone)
+
+	asked := make(map[*ServerPeer]int)
+	for i := 0; i < 2*(peers.Len()-1); i++ {
+		bm.probeHeaderTip(peers)
+		sp := bm.SyncPeer()
+		require.NotNil(t, sp, "probe %d asked nobody", i)
+		require.NotEqual(t, gone, sp)
+		asked[sp]++
+
+		// Settle the probe's request so the next one may run.
+		bm.disarmHeaderSyncTimeout()
+		bm.setSyncPeer(nil)
+	}
+
+	require.Len(t, asked, peers.Len()-1,
+		"the tip probe did not rotate across the candidates")
+	for sp, n := range asked {
+		require.Equal(t, 2, n, "peer %s", sp.Addr())
+	}
+}
+
 // headers wraps the different headers and filters used throughout the tests.
 type headers struct {
 	blockHeaders []headerfs.BlockHeader
