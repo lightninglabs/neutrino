@@ -700,6 +700,52 @@ func TestHeaderSyncEmptyReplyFromSyncPeer(t *testing.T) {
 	require.Empty(t, punished)
 }
 
+// TestHeaderSyncEmptyReplyFromLastPeer checks that a sync peer advertising
+// more than our tip that answers with nothing stays a candidate when it is the
+// only one, and that the tip probe asks it again. Bitcoin Core answers this way
+// while its active chain has less than the minimum chain work. Dropping the
+// peer left the probe with nobody to ask, and header sync stalled until the
+// peer reconnected.
+func TestHeaderSyncEmptyReplyFromLastPeer(t *testing.T) {
+	t.Parallel()
+
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	bm.headerSyncTimeout = time.Hour
+	require.False(t, bm.BlockHeadersSynced())
+
+	var punished []string
+	bm.cfg.QuarantinePeer = func(addr string, _ time.Duration) {
+		punished = append(punished, addr)
+	}
+	bm.cfg.BanPeer = func(addr string, _ banman.Reason) error {
+		punished = append(punished, addr)
+		return nil
+	}
+
+	peer := newTestServerPeer(t, "127.0.0.1:8333", 100)
+	peers := list.New()
+	peers.PushBack(peer)
+	bm.startSync(peers)
+	require.Equal(t, peer, bm.SyncPeer())
+
+	bm.handleHeadersMsgWithPeers(peers, &headersMsg{
+		peer: peer, headers: wire.NewMsgHeaders(),
+	})
+	require.Empty(t, punished)
+	require.Nil(t, bm.SyncPeer())
+	require.Nil(t, bm.headerSyncTimer)
+	require.Equal(t, 1, peers.Len(),
+		"the only candidate was dropped while still connected")
+
+	bm.probeHeaderTip(peers)
+	require.Equal(t, peer, bm.SyncPeer(),
+		"the tip probe did not ask the remaining peer")
+	require.NotNil(t, bm.headerSyncTimer,
+		"the probe's request must carry a deadline")
+	require.Empty(t, punished)
+}
+
 // headers wraps the different headers and filters used throughout the tests.
 type headers struct {
 	blockHeaders []headerfs.BlockHeader

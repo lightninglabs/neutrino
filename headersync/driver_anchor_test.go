@@ -259,3 +259,29 @@ func TestAnchorReplyContinuesSpanWhileCommitPendingOnFrontier(
 
 	requireAnchorSpanContinued(t, f.request, headers, effects)
 }
+
+// TestAnchorReplyRaisesPeerHeight checks that an anchor reply past the height
+// a peer advertised raises that height. A peer that is itself still syncing
+// announces nothing as it catches up, so its advertised height goes stale. If
+// the reply did not raise it, the next plan would aim at the stale height and
+// ask again for a span the reply already went past, and a peer that answers
+// at once turns that into a getheaders loop.
+func TestAnchorReplyRaisesPeerHeight(t *testing.T) {
+	t.Parallel()
+
+	f := newAnchorDriverFixture(t, false, "replier")
+	headers := makeTestHeaders(f.start, 12)
+	view := View{
+		Peers: []PeerCandidate{{ID: "replier", Height: 8}},
+	}
+
+	effects, err := f.processPending(HeadersReceived{
+		PeerID: "replier", PeerHeight: 8, Headers: headers,
+	}, view)
+	require.NoError(t, err)
+	requireReplyTaken(t, effects)
+
+	require.Contains(t, effects, UpdatePeerHeight{
+		PeerID: "replier", Height: 12,
+	})
+}

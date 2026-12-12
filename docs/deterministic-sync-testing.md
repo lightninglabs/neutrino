@@ -258,6 +258,29 @@ For ops that address a slot, `slot = arg % 3` and `sub = arg / 3`. In the
 discovery modes a fork reply is sent as a stale-timestamp reply instead, so
 forks are only served where checkpoints can reject them.
 
+The catch-up fault (`dstFaultCatchUp`, bit 12) has no op of its own. It
+models peers that are themselves still syncing, such as a full node in
+initial block download: they connect advertising height
+`dstCatchUpStart` (6), then serve one more header every
+`dstCatchUpEvery` (2) ops without announcing it, and catch up fully at the
+heal phase. The run's clock is set a year past the fixture's genesis, so
+production never considers its tip current and does not wait for block
+announcements. The fault does not apply to `checkpoint_all`, which plans
+every range before peers connect. Regression seeds saved before the fault
+existed had bit 12 cleared so they keep their original faults.
+
+The minimum-work fault (`dstFaultMinWork`, bit 13) applies only with the
+catch-up fault. Peers answer every getheaders request with an empty headers
+message until they serve `dstMinWorkHeight` (9), while the height they
+advertised is above our tip. Bitcoin Core does this while its active chain has
+less than the minimum chain work. Production must neither punish these peers
+nor forget them.
+
+The harness disconnects a peer that production drops from its candidate list,
+as a server does after a failed send. A peer that only stops being a sync
+candidate while staying connected is therefore not modelled; unit tests cover
+that case.
+
 ## Run phases
 
 ```mermaid
@@ -303,7 +326,11 @@ The heal phase removes faults without hiding the bugs they caused:
 The tip phase runs when the reorg fault class is enabled. Peers announce
 three more honest headers; in the two frontier modes they then announce the
 heavier reorg branch forking at height 10. This drives the serial extension
-path, the chain store rollback, and the block notifications.
+path, the chain store rollback, and the block notifications. With the
+catch-up fault enabled, production follows only its sync peer, so the
+invariant checker also accepts headers on the previous chain until a peer
+is next asked, and peers reply up to the wire limit rather than
+`dstRangeCap`.
 
 ## Fault injection points
 

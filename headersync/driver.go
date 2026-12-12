@@ -364,7 +364,10 @@ func (d *Driver) dispatch(ctx context.Context, event DriverEvent,
 		effects, _ = d.handlePeerDone(ctx, event)
 
 	case BeginSync:
-		effects = d.handleBeginSync(ctx, event, view)
+		effects = d.handleBeginSync(ctx, event)
+
+	case syncDiscover:
+		effects = d.handleSyncDiscover(ctx, event, view)
 
 	case syncDiscovered:
 		effects = d.handleSyncDiscovered(event)

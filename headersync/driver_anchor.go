@@ -157,6 +157,16 @@ func (d *Driver) handleAnchorHeaders(ctx context.Context, view View,
 		finished.Anchor.Confirmations, finished.Confirmed,
 		request.StartHeight, request.StopHeight)
 
+	// The reply proves the peer holds the chain up to the anchor, which
+	// may be past the height it advertised when it connected: a peer that
+	// is itself still syncing announces nothing as it catches up. Raise
+	// its height, so the next plan aims at what the peer can serve rather
+	// than asking again for a span the reply already went past.
+	effects = append(effects, UpdatePeerHeight{
+		PeerID: peerID,
+		Height: int32(finished.Response.Height),
+	})
+
 	if finished.Staged {
 		d.session.StageRange(finished.Range.ID, headers, peerID)
 		log.Infof("headersync range_staged_from_anchor peer=%s "+

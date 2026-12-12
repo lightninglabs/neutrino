@@ -42,6 +42,12 @@ const (
 	// dstMaxSteps bounds the scripted fault phase of one run.
 	dstMaxSteps = 32
 
+	// dstMaxBurst bounds how many requests one peer answers in a single
+	// op without virtual time moving. A sync of the fixture chain needs a
+	// handful, so reaching it means production asks again for every
+	// reply: a getheaders loop with a peer that answers at once.
+	dstMaxBurst = 64
+
 	// dstHealRounds bounds the recovery phase of one run.
 	dstHealRounds = 64
 
@@ -136,6 +142,37 @@ const (
 	// is PoW valid and heavier than the one honest block above its parent,
 	// so only the checkpoint the tip sits on stops it.
 	dstFaultCheckpointFork
+
+	// dstFaultCatchUp starts the peers at dstCatchUpStart, and grows the
+	// chain they serve by one header every dstCatchUpEvery steps, without
+	// announcing it. This is a peer that is itself still syncing, such as
+	// a full node in initial block download, which announces no blocks: it
+	// serves a getheaders request from the chain it has, while the height
+	// it advertised at connect time falls behind. The heal phase lets the
+	// peers reach the target, again without an announcement.
+	dstFaultCatchUp
+
+	// dstFaultMinWork makes catching-up peers answer every getheaders
+	// request with an empty headers message while the chain they serve is
+	// below dstMinWorkHeight, as Bitcoin Core does while its active chain
+	// has less than the minimum chain work. The height they advertised at
+	// connect time is still above our tip. It applies only together with
+	// dstFaultCatchUp.
+	dstFaultMinWork
+)
+
+const (
+	// dstCatchUpStart is the height peers serve at the start of a run
+	// with dstFaultCatchUp.
+	dstCatchUpStart = dstChainHeight / 2
+
+	// dstCatchUpEvery is how many steps it takes a catching-up peer to
+	// gain one header.
+	dstCatchUpEvery = 2
+
+	// dstMinWorkHeight is the height a peer under dstFaultMinWork must
+	// serve before it answers getheaders requests.
+	dstMinWorkHeight = dstCatchUpStart + 3
 )
 
 // dstConfig is the decoded swarm configuration of one seed.
@@ -308,6 +345,9 @@ type dstRun struct {
 	inv      *dstInvariants
 	steps    []string
 	timeouts int
+
+	// stepCount counts the scripted ops performed.
+	stepCount int
 }
 
 // dstSnapshot is the comparable outcome of one run. Two runs of one seed
@@ -483,6 +523,16 @@ func (d *dstRun) headerConfig() headersync.Config {
 func (d *dstRun) build() {
 	t := d.t
 	genesis := chaincfg.SimNetParams.GenesisBlock.Header
+
+	// The clock sits an hour past genesis, so the fixture's tip, mined at
+	// one-second spacing, counts as current. Peers that are still
+	// catching up only make sense behind a tip that is not current, as a
+	// node syncing an old chain sees, so those runs move the clock a year
+	// ahead.
+	now := genesis.Timestamp.Add(time.Hour)
+	if d.catchingUp() {
+		now = genesis.Timestamp.AddDate(1, 0, 0)
+	}
 	bm, err := newBlockManager(&blockManagerCfg{
 		ChainParams:      d.params(),
 		BlockHeaders:     d.store,
@@ -490,9 +540,7 @@ func (d *dstRun) build() {
 		QueryDispatcher:  &mockDispatcher{},
 		TimeSource: dstMedianTime{
 			MedianTimeSource: blockchain.NewMedianTime(),
-			offset: time.Until(
-				genesis.Timestamp.Add(time.Hour),
-			),
+			offset:           time.Until(now),
 		},
 		HeaderSyncTimeout: dstRequestTimeout,
 		BanPeer: func(addr string, reason banman.Reason) error {
@@ -542,6 +590,12 @@ func (d *dstRun) build() {
 		}
 		if d.cfg.mode.discovery() {
 			d.transport.cap = dstRangeCap
+		}
+
+		// The checkpoint-all mode plans every range before the peers
+		// connect, which a peer that is still syncing could not serve.
+		if d.catchingUp() {
+			d.transport.best = dstCatchUpStart
 		}
 	}
 	bm.cfg.HeaderTransport = d.transport
@@ -713,6 +767,8 @@ func messageKey(message any) string {
 		return fmt.Sprintf("retry:%020d", msg.generation)
 	case *headerSyncCooldownMsg:
 		return fmt.Sprintf("cooldown:%020d", msg.generation)
+	case *headerTipProbeMsg:
+		return fmt.Sprintf("probe:%020d", msg.generation)
 	case *headerSyncBootstrapMsg:
 		return "bootstrap"
 	case *headersMsg:
@@ -848,6 +904,10 @@ func (d *dstRun) reply(slot int, kind dstReplyKind) bool {
 func (d *dstRun) answer(request dstHeaderRequest,
 	kind dstReplyKind) *wire.MsgHeaders {
 
+	if d.belowMinWork() {
+		return wire.NewMsgHeaders()
+	}
+
 	fixture := dstChains()
 	chain := d.transport.chain
 	headers := chain[request.start+1 : request.stop+1]
@@ -924,10 +984,37 @@ func (d *dstRun) enabled(fault dstFault) bool {
 	return d.cfg.faults&fault != 0
 }
 
+// catchingUp reports whether the run's peers start behind the target and
+// catch up silently.
+func (d *dstRun) catchingUp() bool {
+	return d.enabled(dstFaultCatchUp) && d.cfg.mode != dstModeCheckpointAll
+}
+
+// belowMinWork reports whether the peers answer every request with nothing,
+// because the chain they serve is still below the minimum chain work.
+func (d *dstRun) belowMinWork() bool {
+	return d.catchingUp() && d.enabled(dstFaultMinWork) &&
+		d.transport.best < dstMinWorkHeight
+}
+
+// catchUp grows the chain the peers serve to height, without announcing it
+// and without changing the height any peer advertised.
+func (d *dstRun) catchUp(height uint32) {
+	if d.transport.best >= height {
+		return
+	}
+	d.transport.best = height
+	d.steps = append(d.steps, fmt.Sprintf("catch_up best=%d", height))
+}
+
 // step decodes and applies one scripted op. An op whose fault class is
 // disabled degrades to an honest reply, so every seed still makes progress.
 func (d *dstRun) step(value byte) {
 	d.t.Helper()
+	d.stepCount++
+	if d.catchingUp() && d.stepCount%dstCatchUpEvery == 0 {
+		d.catchUp(min(d.transport.best+1, dstChainHeight))
+	}
 	op, arg := value%16, int(value/16)
 	slot := arg % dstPeerSlots
 	sub := arg / dstPeerSlots
@@ -952,7 +1039,13 @@ func (d *dstRun) step(value byte) {
 	case op == 4:
 		if d.enabled(dstFaultStall) && sub%2 == 1 {
 			// Keep one peer responsive while the others stall.
-			for d.reply(slot, dstReplyHonest) {
+			for burst := 0; d.reply(slot, dstReplyHonest); burst++ {
+				if burst == dstMaxBurst {
+					d.t.Fatalf("peer in slot %d "+
+						"answered %d requests "+
+						"without time moving",
+						slot, burst)
+				}
 			}
 			for _, peer := range d.current {
 				if peer != nil && d.transport.queuedFor(peer) {
@@ -998,8 +1091,12 @@ func (d *dstRun) step(value byte) {
 		// Without a checkpoint above it, an equal-work fork is a
 		// valid chain and may legitimately win. On mainnet an
 		// attacker cannot mine one, so discovery modes model liars
-		// whose chains fail contextual checks instead.
-		if kind == dstReplyFork && d.cfg.mode.discovery() {
+		// whose chains fail contextual checks instead. Peers that
+		// are catching up may stop a reply short of the next
+		// checkpoint, so the same holds for them.
+		if kind == dstReplyFork &&
+			(d.cfg.mode.discovery() || d.catchingUp()) {
+
 			kind = dstReplyBadTime
 		}
 		label += " reply=" + kind.String()
@@ -1097,6 +1194,7 @@ func (d *dstRun) heal() {
 	d.t.Helper()
 	d.store.mode = dstStoreOK
 	clear(d.transport.blocked)
+
 	// Only empty slots get a fresh peer. Replacing a faulted peer that is
 	// still connected would run the done-peer path, which resets the
 	// header state and restarts sync, and would hide a stall the faulted
@@ -1105,6 +1203,14 @@ func (d *dstRun) heal() {
 		if peer == nil {
 			d.connect(slot)
 		}
+	}
+
+	// A catching-up peer reaches the target without announcing it, so
+	// production has to ask for what it does not know the peer has. The
+	// peers above connect first, so none of them advertises the target
+	// and restarts sync through the new-peer path.
+	if d.catchingUp() {
+		d.catchUp(dstChainHeight)
 	}
 	d.pump()
 	idle := 0
@@ -1158,6 +1264,19 @@ func (d *dstRun) tipPhase() {
 	fixture := dstChains()
 	announce := func(chain []*wire.BlockHeader, from int) {
 		best := uint32(len(chain) - 1)
+
+		// Behind a tip that is not current, production follows only
+		// its sync peer, so an announcement from another peer is
+		// picked up when a peer is next asked, not at once. Until
+		// then the node keeps the chain the peers left. The branch
+		// then comes in a reply rather than whole in the
+		// announcement, and a real peer replies with up to the wire
+		// limit, so the discovery modes' cap, which only exists to
+		// split sync into several spans, would cut the reorg short.
+		if d.catchingUp() {
+			d.inv.orphaned = d.transport.chain
+			d.transport.cap = dstWireCap
+		}
 		d.transport.chain = chain
 		d.transport.best = best
 		d.target = best
@@ -1306,22 +1425,22 @@ func runHeaderTransportDST(t *testing.T, script []byte) dstSnapshot {
 // by running it twice.
 var dstCorpus = [][]byte{
 	{}, {0, 0, 0, 20, 10, 0}, {0, 0, 0, 0, 1}, {0, 0, 0, 4 + 16},
-	{0, 255, 255, 133}, {0, 255, 255, 5, 6}, {0, 255, 255, 7, 4 + 16},
-	{0, 255, 255, 10}, {0, 255, 255, 11},
-	{0, 255, 255, 8, 20, 10, 0, 8},
-	{0, 255, 255, 20, 21, 4 + 16, 5, 6},
-	{1, 255, 255, 0, 1, 2, 15},
-	{2, 255, 255, 0, 1, 2, 15},
-	{3, 255, 255, 0, 1, 2, 15},
-	{4, 255, 255, 0, 1, 2, 15},
-	{3, 255, 255, 10 + 5*16, 0, 1, 2},
-	{4, 255, 255, 10 + 5*16, 0, 1, 2},
-	{2, 255, 255, 11, 10 + 6*16, 0, 1},
-	{1, 255, 255, 8 + 16, 15, 15},
-	{0, 255, 255, 8 + 32, 15, 15},
-	{1, 255, 255, 9, 15, 15}, {1, 255, 255, 9 + 16*4, 15},
-	{1, 255, 255, 12, 0, 15}, {3, 255, 255, 0, 12, 15},
-	{1, 255, 255, 0, 13}, {3, 255, 255, 14, 14 + 16, 15},
+	{0, 255, 239, 133}, {0, 255, 239, 5, 6}, {0, 255, 239, 7, 4 + 16},
+	{0, 255, 239, 10}, {0, 255, 239, 11},
+	{0, 255, 239, 8, 20, 10, 0, 8},
+	{0, 255, 239, 20, 21, 4 + 16, 5, 6},
+	{1, 255, 239, 0, 1, 2, 15},
+	{2, 255, 239, 0, 1, 2, 15},
+	{3, 255, 239, 0, 1, 2, 15},
+	{4, 255, 239, 0, 1, 2, 15},
+	{3, 255, 239, 10 + 5*16, 0, 1, 2},
+	{4, 255, 239, 10 + 5*16, 0, 1, 2},
+	{2, 255, 239, 11, 10 + 6*16, 0, 1},
+	{1, 255, 239, 8 + 16, 15, 15},
+	{0, 255, 239, 8 + 32, 15, 15},
+	{1, 255, 239, 9, 15, 15}, {1, 255, 239, 9 + 16*4, 15},
+	{1, 255, 239, 12, 0, 15}, {3, 255, 239, 0, 12, 15},
+	{1, 255, 239, 0, 13}, {3, 255, 239, 14, 14 + 16, 15},
 
 	// A peer forks one block below the checkpoint the tip sits on, in
 	// the serial and a checkpointed multi-peer mode.
@@ -1333,16 +1452,22 @@ var dstCorpus = [][]byte{
 // replayed by TestHeaderTransportDST so the fix stays fixed. Seeds found
 // before the serial mode existed whose first byte ended in 0xf were
 // re-encoded to a first byte with the same remainder mod five, so they keep
-// their original mode.
+// their original mode. Seeds saved before the catch-up fault existed had
+// bit 12 of their fault mask cleared, so they keep their original faults.
 var dstRegressionSeeds = []string{
+	// An anchor reply past a catching-up peer's advertised height left
+	// the target stale, so discovery asked again for the span the reply
+	// went past, at once and for as long as the peer answered.
+	"adb73d0fc9e67baa36f398cc44c54495289ce898",
+	"6c531438f254a5c8cbe469b462bd4de12919b539d9600530d59eb81f3aa1",
 	// Ambiguous commit stall, B2 ban, torn write in frontier discovery.
-	"01ffff180f0f", "00ffff280f0f", "03ffff000c0f",
+	"01ffef180f0f", "00ffef280f0f", "03ffef000c0f",
 	// F12 sticky rejection and F11 discovery livelock.
-	"3141300b3030", "f477f208201c96081121373b6cafd5cc2f",
-	"5479161c102b44973f909820a050fd3e8a5e6804bcf7de019326",
+	"3141200b3030", "f477e208201c96081121373b6cafd5cc2f",
+	"5479061c102b44973f909820a050fd3e8a5e6804bcf7de019326",
 	// Staged leaks after serial writes and below-tip staging.
 	"40732f9e5a32e68ede3bca6f1c12489bf5098721c492ae923a196503",
-	"f4395d762a43ac360572c13572e5441c614e0973842cdf34b27ccb7ac94e08",
+	"f4394d762a43ac360572c13572e5441c614e0973842cdf34b27ccb7ac94e08",
 	// Overlap abort in anchor discovery.
 	"3465cc0de558c6aa",
 	// Serial path cache and tip consistency.
@@ -1354,11 +1479,11 @@ var dstRegressionSeeds = []string{
 	"05baceae8c60fb040cf599bcb6a96b9296187a1b84081bf190f7120a25c4d67ab2ca",
 	"4b68e926ec48d9f1cfc8d123e73b08af8001434a9e289865",
 	"66fa4297a69e52879dae65edd0af69832a418111e2d2e4a19d547675c48ccf4dbf",
-	"3c7b937a39a6f46f3021287c317877d3",
+	"3c7b837a39a6f46f3021287c317877d3",
 	// Reorg notification deadlock, FSM left behind after a failed serial
 	// write, retry after a failed serial write, and the stale next
 	// checkpoint that let a fork past three checkpoints.
-	"d77bb606ee817e1a5b31f65e4e6905ccf1855ce8db5a79de89bd96fa12e126530d45",
+	"d77ba606ee817e1a5b31f65e4e6905ccf1855ce8db5a79de89bd96fa12e126530d45",
 	"195120c67404a29dc585cb8637de9b98c333e983a88d92704c",
 	"ded4487caf9a7882f5425aeef6378aab1779baf98a6629f1bde352",
 	"7453a47a3d22a22f18b5abbffa735e7e8c81bf47ada842d000dc95854477",
@@ -1367,25 +1492,25 @@ var dstRegressionSeeds = []string{
 	// once peers answered an unknown locator from genesis, as real ones
 	// do. The rest are honest anchors wrongly rejected on a late reply
 	// by an earlier version of that fix.
-	"a2405eaa4967d3d63b2c1f8f",
+	"a2404eaa4967d3d63b2c1f8f",
 	"fdd0c9720864fe8207034484dd6ecc47a749f0568601faaba7",
-	"c5d9f9aaa15a68c3839f", "3a5f6c3f8a599ac6cddd2c6b3f728eb0",
-	"a8369874e9cb4b382946d1031a4ecdad98aef92d69d831e789614565745b",
-	"b33dfa1f13589d746bc11da0229964490c921830bccf599f9e85",
+	"c5d9e9aaa15a68c3839f", "3a5f6c3f8a599ac6cddd2c6b3f728eb0",
+	"a8368874e9cb4b382946d1031a4ecdad98aef92d69d831e789614565745b",
+	"b33dea1f13589d746bc11da0229964490c921830bccf599f9e85",
 	"a8c943e4d6aa6ebf2144a151f8d195e642332e8483",
-	"5374bfd8d312081b844a3ce304b2508f098f39d61e955055",
+	"5374afd8d312081b844a3ce304b2508f098f39d61e955055",
 	"7c1eac6cfea552a9f288ce98f4deaeb0b6467c30e44590e77fba433d3b",
 	// An unvalidated anchor no honest peer knows, two spans above the
 	// tip, and ranges leased from one. Peers answered from below the
 	// start, the reply was dropped, and each honest lessee timed out.
-	"627a90ca47b81c844965b35ba8b3e93a12b9dd4a", "57e3869a79cb901ba0c0",
+	"627a80ca47b81c844965b35ba8b3e93a12b9dd4a", "57e3869a79cb901ba0c0",
 	"2569a4aa5a07db14680fee2bef3fdb1498f62e57436c5b61b7932cc925c00a3f",
 	// A late discovery reply matched to a range from the same locator,
 	// and heal phases that lost peers mid-recovery.
 	"c549a8254d53ba71b6c1416f29523562a5",
-	"277d75d4a62964a270d68e72b3131be1f056dbf0",
-	"5efcd649b1dba97bb29b86658bf2a2bad9c4a9900330885243bf",
-	"2c32dc3e81d1e62029fc492b6b9029a02395adcd82d151cc",
+	"277d65d4a62964a270d68e72b3131be1f056dbf0",
+	"5efcc649b1dba97bb29b86658bf2a2bad9c4a9900330885243bf",
+	"2c32cc3e81d1e62029fc492b6b9029a02395adcd82d151cc",
 	// A corrupt discovery reply winning an anchor, a lagging peer asked
 	// for blocks it never had, and work queued above every peer's tip.
 	"81cbc61289d3bc6f773c1341504a585a1a1d6e1055bcad",
@@ -1398,22 +1523,22 @@ var dstRegressionSeeds = []string{
 	"1b66426e6b5a8ed82ea0095936fa89bca0430d",
 	// Serial mode: a follow-up request to a non-sync peer cancelling the
 	// sync peer's deadline, and a failed follow-up send to the sync peer.
-	"8fc173f7bba5c713c3f4ceaafb8a912e6a8fc5d48377eff027b7",
-	"cfc8b87fa5b27e053a45c56ba6de82f71fa3bbd6",
+	"8fc163f7bba5c713c3f4ceaafb8a912e6a8fc5d48377eff027b7",
+	"cfc8a87fa5b27e053a45c56ba6de82f71fa3bbd6",
 	// Serial mode: a sync peer answering empty kept the role with no
 	// request and no deadline.
 	"ff6240a6106ae838014c714ad54cff39b6ba0afdbaf2842424993232d5",
 	// F12: honest reporters quarantined for conflicting with a liar's
 	// anchor. The policy now punishes neither side of a conflict.
-	"365df8fb129240283bd86bb9d9bd236a2a07925a7de7fb63f43bc24ea5d3f3156f",
-	"186451560b6e4831835530ec47fd115e2bf62f633452a7d0b5b732df4b9841",
-	"81ebd091c01b17af6d3e0c72789cd1ce752241dcbece886bc42072",
-	"d6ecb0470bbf211a18da94056b57d4a729007a21f848",
+	"365de8fb129240283bd86bb9d9bd236a2a07925a7de7fb63f43bc24ea5d3f3156f",
+	"186441560b6e4831835530ec47fd115e2bf62f633452a7d0b5b732df4b9841",
+	"81ebc091c01b17af6d3e0c72789cd1ce752241dcbece886bc42072",
+	"d6eca0470bbf211a18da94056b57d4a729007a21f848",
 	// F13: honest repliers quarantined for failing the stop hash of a
 	// liar's unvalidated anchor.
-	"a7f3544afd06eb171b32511aa021d493a12ee6d5e92aa4ced9ef1e",
-	"897c3d6193c399491bca7305ac2e994a47f0c52108ff434870",
-	"1275b4c81d77a6058ebb494bc4054ffdb9042c850787e3539057ab50a5a67fba8cfa",
+	"a7f3444afd06eb171b32511aa021d493a12ee6d5e92aa4ced9ef1e",
+	"897c2d6193c399491bca7305ac2e994a47f0c52108ff434870",
+	"1275a4c81d77a6058ebb494bc4054ffdb9042c850787e3539057ab50a5a67fba8cfa",
 	"d0e1a09ffbe8d1b8b5c3faf3304ab6b2bc3ac87e74",
 	"8e7e6ccdcb27cc79c96a4d3e4da0e8957b82c4e527b0b91bfe81acbc8609e8",
 	"4ef1c21e83fb1beaea63",
@@ -1427,9 +1552,9 @@ var dstRegressionSeeds = []string{
 	// A cooldown wake during a serial request did not restart discovery,
 	// leaving the run at the start of a span. Both failed on master too.
 	"3b99a35246439b97826bf25fb7599ff9771bd7f35346",
-	"aecab34c59bb103ea898c7c357d9aa5baff19fc3e6356ab43b37",
-	"95fa5afe7fd958e24d1739244c793b813bdb8e99335f",
-	"0e4ff9ec33eef329041c7327304be653c92991f37e6ef9",
+	"aecaa34c59bb103ea898c7c357d9aa5baff19fc3e6356ab43b37",
+	"95fa4afe7fd958e24d1739244c793b813bdb8e99335f",
+	"0e4fe9ec33eef329041c7327304be653c92991f37e6ef9",
 	// Rejecting an anchor that another peer contradicts dropped an honest
 	// peer's discovery request from it, and the late reply was read
 	// against the tip and disconnected the peer.
@@ -1437,6 +1562,31 @@ var dstRegressionSeeds = []string{
 	// A range reply that forked below a checkpoint was judged on the
 	// serial path and lost, and nothing moved sync along afterwards.
 	"bfdb8fdefa88449e5975b1f4b9f715b9db",
+	// Peers that catch up without announcing: header sync stopped once
+	// the sync peer had nothing past the tip, or once every peer was
+	// behind it, and nothing asked again. One seed per mode the fault
+	// applies to.
+	"0100100f0f0f0f0f0f0f0f0f0f", "0200100f0f0f0f0f0f0f0f0f0f",
+	"0300100f0f0f0f0f0f0f0f0f0f", "0400100f0f0f0f0f0f0f0f0f0f",
+	"0f00100f0f0f0f0f0f0f0f0f0f",
+	// The same with every fault, where a serial deadline left set after
+	// it fired kept the tip probe from ever asking.
+	"04ffdf0001020f", "04ffdf5a000102",
+	// A range owner was handed a discovery request on every sync restart
+	// before its range went out, so the range was never requested.
+	"9ad09afc9288e2aac08271cf45cd33a0ee2a7ee0c293",
+	// Peers below the minimum chain work answer with nothing while
+	// advertising a height that covers the range. The empty reply was
+	// judged an invalid block and the honest peer quarantined.
+	"0100300f0f0f0f0f0f0f0f0f0f",
+	"06a9b92b806fa2143f4ffaba56a1b04340317ef5d453bb",
+	// A catching-up peer leased a range past its own tip answered with
+	// the headers it had, and the short reply was judged an invalid
+	// block.
+	"ca275e837bd40d54acf8b56bb374e68544",
+	"52b51bd3c39a4c24d745c2b0b737cb45d6a50ae35af6df566e0e56e35a768ba3",
+	"d4749ab42673e42770d5a310ddbe56bd85b6e5b0e1579904923590398be63ef7",
+	"709d1e733c449e5ba97f3d65ec6d66330e95b9aa47923a71dcd27281e7",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.

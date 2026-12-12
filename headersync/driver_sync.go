@@ -107,6 +107,14 @@ type ClearBootstrapDelay struct{}
 
 func (ClearBootstrapDelay) driverEffect() {}
 
+// syncDiscover follows the dispatch of BeginSync's queued ranges when it
+// planned nothing new, and starts discovery.
+type syncDiscover struct {
+	Sync BeginSync
+}
+
+func (syncDiscover) driverEvent() {}
+
 // syncDiscovered follows the discovery round of BeginSync, once its requests
 // are written.
 type syncDiscovered struct {
@@ -150,8 +158,8 @@ func then(events ...DriverEvent) DriverEffect {
 }
 
 // handleBeginSync decides between the parallel and the serial path.
-func (d *Driver) handleBeginSync(ctx context.Context, event BeginSync,
-	view View) []DriverEffect {
+func (d *Driver) handleBeginSync(ctx context.Context,
+	event BeginSync) []DriverEffect {
 
 	var effects []DriverEffect
 
@@ -178,12 +186,31 @@ func (d *Driver) handleBeginSync(ctx context.Context, event BeginSync,
 		return effects
 	}
 
+	// Ranges planned earlier may still wait for their owner. Each peer
+	// has one request at a time, so discovery first would hand the owner
+	// an anchor request and leave the range unsent. When that repeats on
+	// every restart the range is never requested, and the commits above
+	// it wait for good.
+	effects = append(effects, then(DispatchWork{}, syncDiscover{
+		Sync: event,
+	}))
+
+	return effects
+}
+
+// handleSyncDiscover starts discovery for BeginSync once the queued ranges are
+// dispatched.
+func (d *Driver) handleSyncDiscover(ctx context.Context, event syncDiscover,
+	view View) []DriverEffect {
+
+	var effects []DriverEffect
+
 	discoverEffects, round := d.startDiscovery(
-		ctx, view, event.BestHeight,
+		ctx, view, event.Sync.BestHeight,
 	)
 	effects = append(effects, discoverEffects...)
 	effects = append(effects, then(
-		syncDiscovered{Sync: event, Round: round},
+		syncDiscovered{Sync: event.Sync, Round: round},
 	))
 
 	return effects
