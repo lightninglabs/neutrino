@@ -1392,9 +1392,13 @@ func (d *dstRun) tipPhase() {
 		d.heal()
 	}
 
-	// Extend the honest chain by announcing the new blocks.
+	// Extend the honest chain by announcing the new blocks. The node
+	// must reach the new tip before the next announcement, which would
+	// otherwise draw a fresh request and hide one that was lost.
 	announce(fixture.honest, dstChainHeight+1)
 	d.check("tip_extended")
+	require.NoError(d.t, d.quiescent(),
+		"tip extension did not complete\n%s", d.describe())
 
 	// A branch forking below the last checkpoint must be refused; above
 	// it, the heavier branch must win.
@@ -1734,6 +1738,12 @@ var dstRegressionSeeds = []string{
 	"52b51bd3c39a4c24d745c2b0b737cb45d6a50ae35af6df566e0e56e35a768ba3",
 	"d4741ab42673e42770d5a310ddbe56bd85b6e5b0e1579904923590398be63ef7",
 	"709d1e733c449e5ba97f3d65ec6d66330e95b9aa47923a71dcd27281e7",
+	// Peers announce by inv, as Bitcoin Core does, and the first one to
+	// announce is evicted before it answers. The invs of the others came
+	// while its request was in flight and drew nothing, so the block was
+	// never fetched.
+	"7cfd6e22501ed3b6", "81a5ee9bbe5a402603d107e387c9",
+	"ae5e6c5c14623263918bf09c64d680b5302f5f8889b4d3894b2aa3ce",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.
