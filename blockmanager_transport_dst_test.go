@@ -62,6 +62,22 @@ const (
 	// dstStall is long enough for every outstanding request to expire.
 	dstStall = 2 * time.Second
 
+	// dstDwell is how long the dwell phase keeps faults in place after the
+	// scripted ops, long enough for several bounded-progress windows.
+	dstDwell = 4 * dstProgressBound
+
+	// dstDwellTick is how often honest peers answer during the dwell. It
+	// is shorter than dstRequestTimeout, so no honest request expires.
+	dstDwellTick = dstRequestTimeout / 2
+
+	// dstDwellCheckEvery is how often the dwell checks the invariants
+	// when no message arrived. The dwell also checks once at its end.
+	dstDwellCheckEvery = 10 * time.Second
+
+	// dstDwellCatchUpEvery is how often a catching-up peer gains a header
+	// during the dwell.
+	dstDwellCatchUpEvery = 20 * time.Second
+
 	// dstWireCap is the getheaders reply cap of checkpoint modes.
 	dstWireCap = wire.MaxBlockHeadersPerMsg
 )
@@ -443,6 +459,7 @@ func newDSTRun(t *testing.T, cfg dstConfig) *dstRun {
 	if cfg.mode == dstModeCheckpointAll {
 		d.bm.dispatchHeaderSyncWork(d.peers)
 	}
+	d.inv.prog.on = true
 	d.pump()
 	d.check("start")
 	return d
@@ -1187,11 +1204,51 @@ func (d *dstRun) shutdown() {
 	require.Len(d.t, d.in.peer, pending)
 }
 
+// dwell lets virtual time run with the scripted phase's faults still in
+// place: a blocked peer stays blocked, a stalled peer stays silent, a store
+// that is down stays down, and peers that are catching up keep catching up.
+// Only peers that never misbehaved answer, each tick, so the bounded-progress
+// monitor sees how production fares with the honest peers it has. A tick is
+// shorter than a request deadline, so a request to an honest peer is always
+// answered before it expires.
+func (d *dstRun) dwell() {
+	d.t.Helper()
+	for elapsed := time.Duration(0); elapsed < dstDwell; {
+		for slot, peer := range d.current {
+			if peer == nil || d.faulted[peer.Addr()] != "" {
+				continue
+			}
+			for burst := 0; d.reply(slot, dstReplyHonest); burst++ {
+				if burst == dstMaxBurst {
+					d.t.Fatalf("peer in slot %d answered "+
+						"%d requests without time "+
+						"moving", slot, burst)
+				}
+			}
+		}
+		time.Sleep(dstDwellTick)
+		elapsed += dstDwellTick
+		if d.catchingUp() && elapsed%dstDwellCatchUpEvery == 0 {
+			d.catchUp(min(d.transport.best+1, dstChainHeight))
+		}
+		d.pump()
+
+		// Every handled message is checked already, and nothing the
+		// monitor reads changes between messages, so a check here
+		// only lets the elapsed time count.
+		if elapsed%dstDwellCheckEvery == 0 {
+			d.check("dwell")
+		}
+	}
+	d.check("dwell_end")
+}
+
 // heal restores storage and gives every slot a responsive, honest peer. It
 // changes only the environment, never scheduler state: replies and real
 // deadlines must finish the work without directly invoking commit.
 func (d *dstRun) heal() {
 	d.t.Helper()
+	d.inv.prog.on = false
 	d.store.mode = dstStoreOK
 	clear(d.transport.blocked)
 
@@ -1405,6 +1462,10 @@ func runHeaderTransportDST(t *testing.T, script []byte) dstSnapshot {
 				break
 			}
 			d.step(value)
+		}
+		if !d.stopped {
+			d.dwell()
+			dstProgressRunDone(d, script)
 		}
 		if !d.stopped {
 			d.heal()
@@ -1680,6 +1741,7 @@ func TestHeaderTransportDSTSwarm(t *testing.T) {
 				i+1, seed)
 		}
 	}
+	t.Logf("progress: %s", dstProgressExcuseReport())
 }
 
 func TestHeaderTransportCheckpointRetry(t *testing.T) {
