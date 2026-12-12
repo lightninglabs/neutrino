@@ -1041,9 +1041,10 @@ func (d *dstRun) step(value byte) {
 			// Keep one peer responsive while the others stall.
 			for burst := 0; d.reply(slot, dstReplyHonest); burst++ {
 				if burst == dstMaxBurst {
-					d.t.Fatalf("peer in slot %d answered %d "+
-						"requests without time "+
-						"moving", slot, burst)
+					d.t.Fatalf("peer in slot %d "+
+						"answered %d requests "+
+						"without time moving",
+						slot, burst)
 				}
 			}
 			for _, peer := range d.current {
