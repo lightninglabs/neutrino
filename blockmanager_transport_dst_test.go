@@ -1648,6 +1648,13 @@ var dstRegressionSeeds = []string{
 	"52b51bd3c39a4c24d745c2b0b737cb45d6a50ae35af6df566e0e56e35a768ba3",
 	"d4749ab42673e42770d5a310ddbe56bd85b6e5b0e1579904923590398be63ef7",
 	"709d1e733c449e5ba97f3d65ec6d66330e95b9aa47923a71dcd27281e7",
+
+	// The tip probe waited out a stalled peer's two minute cooldown
+	// before asking the honest peer that was still connected. Found by the
+	// bounded-progress monitor during the dwell, in a frontier1 and a
+	// serial run.
+	"a8f81c996b171db9d6700f70e025",
+	"5f18926bd6ac673220",
 }
 
 // dstSeeds returns the fixed corpus plus every regression seed.
