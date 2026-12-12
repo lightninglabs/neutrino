@@ -214,6 +214,12 @@ type dstHeaderRequest struct {
 	stop  uint32
 	// stopKnown is false for discovery requests with a zero stop hash.
 	stopKnown bool
+
+	// chain is the chain the peer resolved the request against. A peer
+	// reads the locator and the headers it returns from one chain, so a
+	// reply that arrives after the peers moved to another chain still
+	// comes from the chain the peer had when it took the request.
+	chain []*wire.BlockHeader
 }
 
 // dstHeaderTransport models each connection's outbound getheaders queue. A peer
@@ -274,6 +280,7 @@ func (d *dstHeaderTransport) SendGetHeaders(peer *ServerPeer,
 	}
 	d.queued = append(d.queued, dstHeaderRequest{
 		peer: peer, start: start, stop: end, stopKnown: stopKnown,
+		chain: d.chain,
 	})
 	d.sent++
 	return nil
@@ -909,7 +916,7 @@ func (d *dstRun) answer(request dstHeaderRequest,
 	}
 
 	fixture := dstChains()
-	chain := d.transport.chain
+	chain := request.chain
 	headers := chain[request.start+1 : request.stop+1]
 	if request.start < dstChainHeight {
 		count := int(request.stop - request.start)

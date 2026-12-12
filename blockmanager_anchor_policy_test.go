@@ -258,6 +258,7 @@ func TestHeaderConflictWithTrustedAnchorReplansNothing(t *testing.T) {
 			peer: peer,
 			headers: d.answer(dstHeaderRequest{
 				peer: peer, start: 0, stop: 4,
+				chain: d.transport.chain,
 			}, dstReplyBadTime),
 		})
 		require.Equal(t, sent, d.transport.sent,
