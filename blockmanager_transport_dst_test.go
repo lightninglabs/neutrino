@@ -247,12 +247,16 @@ type dstHeaderTransport struct {
 	sent    int
 }
 
-// SendGetHeaders queues a request in the peer's single outbound slot.
+// SendGetHeaders queues a request in the peer's single outbound slot. A
+// blocked peer accepts the request and drops it, as a dead connection does:
+// production's send only queues the message, so it cannot fail, and the
+// request simply never gets an answer.
 func (d *dstHeaderTransport) SendGetHeaders(peer *ServerPeer,
 	locator blockchain.BlockLocator, stop *chainhash.Hash) error {
 
 	if d.blocked[peer.Addr()] {
-		return errors.New("simulated outbound queue blocked")
+		d.sent++
+		return nil
 	}
 	if len(locator) == 0 || stop == nil {
 		return errors.New("missing header request boundaries")
@@ -1515,6 +1519,10 @@ var dstCorpus = [][]byte{
 // re-encoded to a first byte with the same remainder mod five, so they keep
 // their original mode. Seeds saved before the catch-up fault existed had
 // bit 12 of their fault mask cleared, so they keep their original faults.
+// Seeds with the block fault that were found while a blocked send returned an
+// error now have the send accepted and dropped, since production's send
+// cannot fail. They decode to the same ops and now exercise the request
+// deadline instead.
 var dstRegressionSeeds = []string{
 	// An anchor reply past a catching-up peer's advertised height left
 	// the target stale, so discovery asked again for the span the reply
