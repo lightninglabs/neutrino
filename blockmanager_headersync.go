@@ -107,26 +107,16 @@ func (b *blockManager) probeHeaderTip(peers *list.List) {
 		return
 	}
 
-	// Ask the connected peer that advertises the most, whatever its
-	// height: the height may be stale. Nothing is in flight, so the sync
+	// Ask the connected candidate after the one the last probe asked,
+	// whatever its advertised height: the height may be stale, and with
+	// several peers still syncing the one that advertises the most need
+	// not be the first to have more. Nothing is in flight, so the sync
 	// peer can change here.
-	var (
-		peer *ServerPeer
-		best syncPeerCandidate
-	)
-	for e := peers.Front(); e != nil; e = e.Next() {
-		sp := e.Value.(*ServerPeer)
-		if peerDisconnected(sp) {
-			continue
-		}
-		candidate := newSyncPeerCandidate(sp)
-		if peer == nil || syncPeerOrdersBefore(candidate, best) {
-			peer, best = sp, candidate
-		}
-	}
+	peer := nextProbePeer(peers, b.headerTipProbePeer)
 	if peer == nil {
 		return
 	}
+	b.headerTipProbePeer = peer
 
 	tips := b.tipFeed.Snapshot()
 	log.Debugf("Header tip at height %d (%v) is not current and no "+
@@ -141,6 +131,31 @@ func (b *blockManager) probeHeaderTip(peers *list.List) {
 		BestHeight: tips.BlockHeight,
 		TipHeight:  tips.BlockHeight,
 	}, peer)
+}
+
+// nextProbePeer returns the first connected candidate after last in the list,
+// wrapping around, or the first connected one if last is not in the list.
+func nextProbePeer(peers *list.List, last *ServerPeer) *ServerPeer {
+	start := peers.Front()
+	for e := peers.Front(); e != nil; e = e.Next() {
+		if e.Value == last {
+			start = e.Next()
+			break
+		}
+	}
+
+	for i := 0; i < peers.Len(); i++ {
+		if start == nil {
+			start = peers.Front()
+		}
+		sp := start.Value.(*ServerPeer)
+		if !peerDisconnected(sp) {
+			return sp
+		}
+		start = start.Next()
+	}
+
+	return nil
 }
 
 // cancelHeaderCooldownWakeup stops a pending cooldown wakeup.
