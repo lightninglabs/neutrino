@@ -57,6 +57,10 @@ type dstInvariants struct {
 	// skipLeases disables the lease check for fixed tests that tamper
 	// with session state directly.
 	skipLeases bool
+
+	// prog is the bounded-progress liveness monitor. A restart keeps it,
+	// since a restart does not excuse a stall.
+	prog dstProgress
 }
 
 // newDSTInvariants returns an oracle for d.
@@ -87,6 +91,7 @@ func (v *dstInvariants) check(event string) {
 		v.leases(event)
 	}
 	v.honestImmunity(event)
+	v.progress(event)
 }
 
 // fail reports a violated invariant with the run's state.

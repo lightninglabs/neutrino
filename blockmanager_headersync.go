@@ -95,13 +95,17 @@ func (b *blockManager) cancelHeaderTipProbe() {
 // announces no blocks, and the height it advertised at connect time falls
 // behind what it can serve, so without the probe the tip would stay where the
 // peer was when it last answered.
+//
+// A pending cooldown wake does not hold the probe back. It belongs to a peer
+// that stalled or misbehaved, often one already disconnected, and when it
+// fires it only restarts sync from the heights peers advertised, which are
+// the stale ones the probe exists to look past.
 func (b *blockManager) probeHeaderTip(peers *list.List) {
 	if b.BlockHeadersSynced() {
 		return
 	}
 	if b.headerSyncTimer != nil || b.pendingHeaderCommit != nil ||
 		b.headerCommitRetryTimer != nil ||
-		b.headerCooldownTimer != nil ||
 		b.headerSync.Driver().Activity().HasWork() {
 
 		return

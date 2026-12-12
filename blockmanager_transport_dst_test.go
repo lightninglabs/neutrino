@@ -62,6 +62,22 @@ const (
 	// dstStall is long enough for every outstanding request to expire.
 	dstStall = 2 * time.Second
 
+	// dstDwell is how long the dwell phase keeps faults in place after the
+	// scripted ops, long enough for several bounded-progress windows.
+	dstDwell = 4 * dstProgressBound
+
+	// dstDwellTick is how often honest peers answer during the dwell. It
+	// is shorter than dstRequestTimeout, so no honest request expires.
+	dstDwellTick = dstRequestTimeout / 2
+
+	// dstDwellCheckEvery is how often the dwell checks the invariants
+	// when no message arrived. The dwell also checks once at its end.
+	dstDwellCheckEvery = 10 * time.Second
+
+	// dstDwellCatchUpEvery is how often a catching-up peer gains a header
+	// during the dwell.
+	dstDwellCatchUpEvery = 20 * time.Second
+
 	// dstWireCap is the getheaders reply cap of checkpoint modes.
 	dstWireCap = wire.MaxBlockHeadersPerMsg
 )
@@ -258,12 +274,16 @@ type dstHeaderTransport struct {
 	sent     int
 }
 
-// SendGetHeaders queues a request in the peer's single outbound slot.
+// SendGetHeaders queues a request in the peer's single outbound slot. A
+// blocked peer accepts the request and drops it, as a dead connection does:
+// production's send only queues the message, so it cannot fail, and the
+// request simply never gets an answer.
 func (d *dstHeaderTransport) SendGetHeaders(peer *ServerPeer,
 	locator blockchain.BlockLocator, stop *chainhash.Hash) error {
 
 	if d.blocked[peer.Addr()] {
-		return errors.New("simulated outbound queue blocked")
+		d.sent++
+		return nil
 	}
 	if len(locator) == 0 || stop == nil {
 		return errors.New("missing header request boundaries")
@@ -471,6 +491,7 @@ func newDSTRun(t *testing.T, cfg dstConfig) *dstRun {
 	if cfg.mode == dstModeCheckpointAll {
 		d.bm.dispatchHeaderSyncWork(d.peers)
 	}
+	d.inv.prog.on = true
 	d.pump()
 	d.check("start")
 	return d
@@ -1267,11 +1288,51 @@ func (d *dstRun) shutdown() {
 	require.Len(d.t, d.in.peer, pending)
 }
 
+// dwell lets virtual time run with the scripted phase's faults still in
+// place: a blocked peer stays blocked, a stalled peer stays silent, a store
+// that is down stays down, and peers that are catching up keep catching up.
+// Only peers that never misbehaved answer, each tick, so the bounded-progress
+// monitor sees how production fares with the honest peers it has. A tick is
+// shorter than a request deadline, so a request to an honest peer is always
+// answered before it expires.
+func (d *dstRun) dwell() {
+	d.t.Helper()
+	for elapsed := time.Duration(0); elapsed < dstDwell; {
+		for slot, peer := range d.current {
+			if peer == nil || d.faulted[peer.Addr()] != "" {
+				continue
+			}
+			for burst := 0; d.reply(slot, dstReplyHonest); burst++ {
+				if burst == dstMaxBurst {
+					d.t.Fatalf("peer in slot %d answered "+
+						"%d requests without time "+
+						"moving", slot, burst)
+				}
+			}
+		}
+		time.Sleep(dstDwellTick)
+		elapsed += dstDwellTick
+		if d.catchingUp() && elapsed%dstDwellCatchUpEvery == 0 {
+			d.catchUp(min(d.transport.best+1, dstChainHeight))
+		}
+		d.pump()
+
+		// Every handled message is checked already, and nothing the
+		// monitor reads changes between messages, so a check here
+		// only lets the elapsed time count.
+		if elapsed%dstDwellCheckEvery == 0 {
+			d.check("dwell")
+		}
+	}
+	d.check("dwell_end")
+}
+
 // heal restores storage and gives every slot a responsive, honest peer. It
 // changes only the environment, never scheduler state: replies and real
 // deadlines must finish the work without directly invoking commit.
 func (d *dstRun) heal() {
 	d.t.Helper()
+	d.inv.prog.on = false
 	d.store.mode = dstStoreOK
 	clear(d.transport.blocked)
 	clear(d.transport.ignoring)
@@ -1540,6 +1601,10 @@ func runHeaderTransportDST(t *testing.T, script []byte) dstSnapshot {
 			d.step(value)
 		}
 		if !d.stopped {
+			d.dwell()
+			dstProgressRunDone(d, script)
+		}
+		if !d.stopped {
 			d.heal()
 			if d.enabled(dstFaultReorg) {
 				d.tipPhase()
@@ -1604,7 +1669,10 @@ var dstCorpus = [][]byte{
 // their original mode. Seeds saved before the catch-up fault existed had
 // bit 12 of their fault mask cleared, and seeds saved before the inv and
 // ignore faults existed had bits 14 and 15 cleared, so they keep their
-// original faults.
+// original faults. Seeds with the block fault that were found while a blocked
+// send returned an error now have the send accepted and dropped, since
+// production's send cannot fail. They decode to the same ops and now exercise
+// the request deadline instead.
 var dstRegressionSeeds = []string{
 	// An unsolicited reply that failed the checkpoint at the tip rolled
 	// back to the tip itself, and the in-flight range requests above it
@@ -1743,6 +1811,14 @@ var dstRegressionSeeds = []string{
 	"52b51bd3c39a4c24d745c2b0b737cb45d6a50ae35af6df566e0e56e35a768ba3",
 	"d4741ab42673e42770d5a310ddbe56bd85b6e5b0e1579904923590398be63ef7",
 	"709d1e733c449e5ba97f3d65ec6d66330e95b9aa47923a71dcd27281e7",
+
+	// The tip probe waited out a stalled peer's two minute cooldown
+	// before asking the honest peer that was still connected. Found by the
+	// bounded-progress monitor during the dwell, in a frontier1 and a
+	// serial run.
+	"a8f81c996b171db9d6700f70e025",
+	"5f18126bd6ac673220",
+
 	// Peers announce by inv, as Bitcoin Core does, and the first one to
 	// announce is evicted before it answers. The invs of the others came
 	// while its request was in flight and drew nothing, so the block was
@@ -1842,6 +1918,7 @@ func TestHeaderTransportDSTSwarm(t *testing.T) {
 				i+1, seed)
 		}
 	}
+	t.Logf("progress: %s", dstProgressExcuseReport())
 }
 
 func TestHeaderTransportCheckpointRetry(t *testing.T) {
