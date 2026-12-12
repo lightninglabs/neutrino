@@ -55,7 +55,7 @@ func (h *blockHandler) Receive(_ context.Context,
 		h.bm.dispatchInbound(h.peers, msg)
 
 	case *donePeerMsg, *headerSyncBootstrapMsg, *headerSyncCooldownMsg,
-		*headerSyncCommitRetryMsg:
+		*headerSyncCommitRetryMsg, *headerTipProbeMsg:
 
 		h.bm.handlePeerMessage(h.peers, msg)
 

@@ -100,6 +100,32 @@ func contradictsRangeStop(rng HeaderRange, headers []*wire.BlockHeader) bool {
 	return headers[expected-1].BlockHash() != rng.StopHash
 }
 
+// shortOfRangeStop reports whether headers are a connected prefix of rng that
+// ends before its stop height, an empty reply included. Such a reply proves no
+// fault: it is what an honest peer whose chain ends below the stop sends.
+func shortOfRangeStop(rng HeaderRange, headers []*wire.BlockHeader) bool {
+	if rng.StopHeight <= rng.StartHeight {
+		return false
+	}
+	if len(headers) >= int(rng.StopHeight-rng.StartHeight) {
+		return false
+	}
+	if len(headers) == 0 {
+		return true
+	}
+	if headers[0].PrevBlock != rng.StartHash {
+		return false
+	}
+
+	for i := 1; i < len(headers); i++ {
+		if headers[i].PrevBlock != headers[i-1].BlockHash() {
+			return false
+		}
+	}
+
+	return true
+}
+
 // ValidateAnchorResponse checks the structural properties of an anchor
 // discovery response. It verifies that the response starts at the requested
 // locator hash, is internally connected, stays within the requested span, and
