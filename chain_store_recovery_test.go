@@ -656,7 +656,7 @@ func TestChainStoreFilterRollbackLostAckAndReadback(t *testing.T) {
 
 		// Start with the filter watermark published at the tip.
 		host := &chainStoreHost{manager: bm}
-		host.PublishFilterTip(3, fixture.honest[3].BlockHash())
+		host.PublishFilterTip(3, *fixture.honest[3])
 		fault := &chainStoreFilterRollbackFault{
 			FilterHeaderStore: filters,
 			applied:           true,

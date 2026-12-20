@@ -409,7 +409,7 @@ func newBlockManager(cfg *blockManagerCfg) (*blockManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	bm.tipFeed.SetFilterTip(filterHeight, fh.BlockHash())
+	bm.tipFeed.SetFilterTip(filterHeight, fh.BlockHash(), fh.Timestamp)
 
 	// The chain store actor exists from construction so that every
 	// header and filter header write goes through it, whether or not
@@ -532,7 +532,7 @@ func (b *blockManager) ResetHeaderState() error {
 		return fmt.Errorf("failed to fetch block header at filter "+
 			"tip height %d: %w", filterHeight, err)
 	}
-	b.tipFeed.SetFilterTip(filterHeight, fh.BlockHash())
+	b.tipFeed.SetFilterTip(filterHeight, fh.BlockHash(), fh.Timestamp)
 
 	log.Infof("Block manager header state reset: block tip=%d, "+
 		"filter tip=%d", height, filterHeight)

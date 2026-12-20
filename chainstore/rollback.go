@@ -273,7 +273,7 @@ func (s *Store) settleInterruptedStep(intent *rollbackIntent) error {
 		if err != nil {
 			return err
 		}
-		s.host.RewindFilterTip(filterHeight, filterHeader.BlockHash())
+		s.host.RewindFilterTip(filterHeight, *filterHeader)
 
 		if _, err := blocks.RollbackLastBlock(); err != nil {
 			return err
@@ -341,7 +341,7 @@ func (s *Store) rollBackBlocks(intent *rollbackIntent) error {
 			}
 
 			filterHeight = uint32(stamp.Height)
-			s.host.RewindFilterTip(filterHeight, parentHash)
+			s.host.RewindFilterTip(filterHeight, *parent)
 		}
 
 		if _, err := blocks.RollbackLastBlock(); err != nil {
@@ -405,7 +405,7 @@ func (s *Store) refreshFilterTip() error {
 	if err != nil {
 		return err
 	}
-	s.host.RewindFilterTip(height, header.BlockHash())
+	s.host.RewindFilterTip(height, *header)
 
 	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino/headerfs"
 )
@@ -26,7 +25,7 @@ type Host interface {
 	PublishedFilterHeight() uint32
 
 	// PublishFilterTip makes the block at height the visible filter tip.
-	PublishFilterTip(height uint32, hash chainhash.Hash)
+	PublishFilterTip(height uint32, header wire.BlockHeader)
 
 	// PublishFilterHeaders makes the last of headers, which start at
 	// startHeight, the visible filter tip, and sends a connected
@@ -36,7 +35,7 @@ type Host interface {
 	// RewindFilterTip lowers the visible filter tip to height, and does
 	// nothing if it's already at or below height. Durable filter headers
 	// that were never published stay unpublished.
-	RewindFilterTip(height uint32, hash chainhash.Hash)
+	RewindFilterTip(height uint32, header wire.BlockHeader)
 
 	// BlockConnected sends a connected notification. It blocks until the
 	// notification is accepted or the node shuts down.

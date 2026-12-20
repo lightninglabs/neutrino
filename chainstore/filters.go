@@ -231,7 +231,7 @@ func (s *Store) reconcileFilterTip() error {
 				height)
 		}
 
-		s.host.PublishFilterTip(height, hash)
+		s.host.PublishFilterTip(height, *header)
 		s.host.BlockConnected(*header, height)
 	}
 
