@@ -1255,36 +1255,19 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	return &s, nil
 }
 
-// BestBlock retrieves the most recent block's height and hash where we
-// have both the header and filter header ready.
+// BestBlock retrieves the most recent block's height, hash and timestamp where
+// we have both the header and filter header ready.
+//
+// The stamp comes from one snapshot of the tips the chain store has published,
+// rather than from separate reads of the block and filter header stores. A
+// reorg that lands between two store reads could otherwise pair a block with a
+// filter height it never had, or remove the block a later read asks for. The
+// timestamp is part of the snapshot, so a caller doesn't need a second read,
+// which a reorg could also invalidate, to learn it.
 func (s *ChainService) BestBlock() (*headerfs.BlockStamp, error) {
-	bestHeader, bestHeight, err := s.BlockHeaders.ChainTip()
-	if err != nil {
-		return nil, err
-	}
+	best := s.blockManager.tipFeed.Snapshot().BestStamp()
 
-	_, filterHeight, err := s.RegFilterHeaders.ChainTip()
-	if err != nil {
-		return nil, err
-	}
-
-	// Filter headers might lag behind block headers, so we can fetch a
-	// previous block header if the filter headers are not caught up.
-	if filterHeight < bestHeight {
-		bestHeight = filterHeight
-		bestHeader, err = s.BlockHeaders.FetchHeaderByHeight(
-			bestHeight,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &headerfs.BlockStamp{
-		Height:    int32(bestHeight),
-		Hash:      bestHeader.BlockHash(),
-		Timestamp: bestHeader.Timestamp,
-	}, nil
+	return &best, nil
 }
 
 // GetBlockHash returns the block hash at the given height.
