@@ -77,6 +77,12 @@ func readyStamp(t *testing.T, blocks headerfs.BlockHeaderStore,
 // header and filter header were both ready at one instant, and must not fail
 // because a block it read a moment ago is gone. These are the reads behind
 // lnd#11851 on a Neutrino backend.
+//
+// The hooks sit between the store reads BestBlock used to make. On master
+// they fire and the read tears; BestBlock now reads only the published
+// snapshot, so the test checks that no hook fired. The interleavings of a
+// snapshot read with a concurrent rollback are covered by the TipRead model
+// in formal/tla.
 func TestBestBlockReorgBetweenReads(t *testing.T) {
 	t.Run("filter catches up on the new branch", func(t *testing.T) {
 		synctest.Test(t, testBestBlockTornByCatchUp)
@@ -129,6 +135,10 @@ func testBestBlockTornByCatchUp(t *testing.T) {
 	best, err := cs.BestBlock()
 	require.NoError(t, err)
 
+	// BestBlock reads the published snapshot, not the stores, so the
+	// hook between the old code's store reads never runs.
+	require.NotNil(t, hooked.hook, "BestBlock read the filter store")
+
 	// The answer is the ready block before the reorg, or after it. The old
 	// tip block was never ready, since its filter header never existed.
 	after := readyStamp(t, blocks, filters)
@@ -161,6 +171,10 @@ func testBestBlockTornByRollback(t *testing.T) {
 
 	best, err := cs.BestBlock()
 	require.NoError(t, err)
+
+	// BestBlock reads the published snapshot, not the stores, so the
+	// hook between the old code's store reads never runs.
+	require.NotNil(t, hooked.hook, "BestBlock read the block store")
 
 	after := readyStamp(t, blocks, filters)
 	require.Contains(t, []headerfs.BlockStamp{before, after}, *best)
