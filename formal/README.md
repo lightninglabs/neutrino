@@ -16,6 +16,10 @@ for stronger guarantees:
 
 Run both with `formal/check.sh`, or `p-models/scripts/check-formal.sh`.
 
+`tla/TipRead.tla` is a separate model, of how `ChainService.BestBlock` reads
+the chain tip while the chain store rolls back a reorg. It's described at the
+end, in [The tip read model](#the-tip-read-model).
+
 ## What is modeled
 
 A block is a branch and a height. The honest branch is the chain every honest
@@ -273,3 +277,55 @@ punishes an honest peer, and 3 stops sync.
    did through `rejectAnchorsFrom`. `FixedStacked` and `FixedStackedLive`
    pass. The vectors no longer hold a live anchor above a rejected one, since
    the shipped driver cannot reach that state.
+
+## The tip read model
+
+`tla/TipRead.tla` checks two rules that lnd#11851 depends on. A Neutrino
+node's `GetInfo` asked `BestBlock` for the tip and then asked for that tip's
+header to learn its timestamp. A reorg between the reads could fail either one.
+
+The model has two processes:
+
+- `actor` is the chain store actor. It connects blocks, connects filter
+  headers, runs one reorg and snapshots. Each label is one store operation or
+  one publication to the tip feed, so the reader can run between any two. A
+  reorg removes one block at a time: the filter header if there is one, then
+  the block. Either delete can fail before it applies, or apply and then
+  report a failure. The next command settles and resumes the retained
+  rollback first, as `Store.resumePendingRollback` does. Once its commands
+  run out, the actor snapshots until the published tips meet the durable
+  ones, as the block manager's snapshot retry does.
+- `reader` calls `BestBlock`. With `Read = "Stores"` it reads the block
+  tip, the filter tip and the block at the filter height from the stores,
+  and then asks for the header by hash, as lnd's `IsSynced` did. With
+  `Read = "Snapshot"` it takes one snapshot of the published tips, which
+  carries the timestamp, so it makes no second read.
+
+`Order` picks whether a rollback deletes a row and then lowers its published
+tip (`DeleteFirst`), or lowers the tip and then deletes (`UnpublishFirst`).
+
+Properties:
+
+- `PublishedDurable`: both published tips are durable, and the published
+  filter tip names the block the block store holds at its height. A reader
+  that snapshots the feed and then reads the store always finds the row.
+- `BestBlockSound`: every stamp `BestBlock` returns had its header and filter
+  header ready, and bound to the same block, at one instant during the call.
+- `NoError`: no `BestBlock` call fails, and neither does a read its caller
+  makes.
+- `ConvergedAtEnd` and `Terminates`: the actor stops, and when it does, no
+  rollback is retained and the published tips are the durable ones. A tip
+  that came down before a delete that then failed is never stranded.
+
+| Config | Design | Expected |
+| --- | --- | --- |
+| `TipReadFixed` | shipped: snapshot read, unpublish first, up to three failed deletes | no violation |
+| `TipReadMaster` | 3eaad90: store reads, delete first | a read fails (`NoError`) |
+| `TipReadStoresTorn` | store reads, unpublish first | a torn stamp (`BestBlockSound`) |
+| `TipReadDeleteFirst` | snapshot read, delete first | a published tip the store lost (`PublishedDurable`) |
+
+The last two show that each half of the fix is needed. In `TipReadStoresTorn`,
+the reader takes the old tip block, then a reorg replaces it and its filter
+header lands, then the reader takes the new filter height. It returns the old
+block, which never had a filter header. In `TipReadDeleteFirst`, the published
+block tip still names a block the rollback has already deleted.
