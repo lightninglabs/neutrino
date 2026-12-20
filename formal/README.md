@@ -306,16 +306,20 @@ tip (`DeleteFirst`), or lowers the tip and then deletes (`UnpublishFirst`).
 
 Properties:
 
-- `PublishedDurable`: both published tips are durable, and the published
-  filter tip names the block the block store holds at its height. A reader
-  that snapshots the feed and then reads the store always finds the row.
+- `PublishedDurable`: at no instant does a published tip name a row the
+  store lacks, and the published filter tip names the block the block store
+  holds at its height. A reader that snapshots the feed and reads the store
+  later can still miss a row a rollback deleted in between; the order
+  narrows that window to the reader's own delay, it doesn't close it.
 - `BestBlockSound`: every stamp `BestBlock` returns had its header and filter
   header ready, and bound to the same block, at one instant during the call.
 - `NoError`: no `BestBlock` call fails, and neither does a read its caller
-  makes.
-- `ConvergedAtEnd` and `Terminates`: the actor stops, and when it does, no
-  rollback is retained and the published tips are the durable ones. A tip
-  that came down before a delete that then failed is never stranded.
+  makes. Only the store-read design can fail, so `TipReadFixed` doesn't
+  check it; it's the property `TipReadMaster` breaks.
+- `NoStrand`: whenever the actor is between commands with no rollback
+  retained, the published tips are the durable ones. A tip that came down
+  before a delete that then failed is brought back by the resume itself.
+- `Terminates`: the actor stops, so every retained rollback completes.
 
 | Config | Design | Expected |
 | --- | --- | --- |

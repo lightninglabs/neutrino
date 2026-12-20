@@ -128,9 +128,11 @@ define
     \* NoError: no BestBlock call, and no read its caller makes, fails.
     NoError == ~err
 
-    \* ConvergedAtEnd: once the actor stops, the published tips are the
-    \* durable ones and no rollback is retained.
-    ConvergedAtEnd == pc["actor"] = "Done" => Settled
+    \* NoStrand: whenever the actor is between commands with no rollback
+    \* retained, the published tips are the durable ones.  A tip lowered
+    \* before a delete that then failed is brought back by the resume
+    \* itself, not left for a later snapshot to heal.
+    NoStrand == (pc["actor"] = "Cmd" /\ target = -1) => Settled
 
     Bounded == faults <= MaxFaults /\ ops <= MaxOps
 end define;
@@ -417,7 +419,9 @@ NoError == ~err
 
 
 
-ConvergedAtEnd == pc["actor"] = "Done" => Settled
+
+
+NoStrand == (pc["actor"] = "Cmd" /\ target = -1) => Settled
 
 Bounded == faults <= MaxFaults /\ ops <= MaxOps
 
@@ -498,7 +502,7 @@ Settle == /\ pc["actor"] = "Settle"
                                 /\ pc' = [pc EXCEPT !["actor"] = "SettleDel"]
                                 /\ step' = step
                 ELSE /\ Assert(bt + 1 = step[1], 
-                               "Failure of assertion at line 197, column 9.")
+                               "Failure of assertion at line 199, column 9.")
                      /\ pc' = [pc EXCEPT !["actor"] = "SettleDone"]
                      /\ UNCHANGED << pubB, pubF, step >>
           /\ UNCHANGED << bt, ft, blk, flt, target, reorged, ops, faults, 

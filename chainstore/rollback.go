@@ -246,7 +246,7 @@ func (s *Store) resumePendingRollback() error {
 //
 // A removal lowers each published tip before it deletes the row, so in states
 // 1 and 2 the published tips can already sit below the durable ones. That's
-// the safe direction: nothing reads a published tip the store doesn't hold,
+// the safe direction: no published tip names a row the store doesn't hold,
 // and the removal that follows brings the two back together.
 func (s *Store) settleInterruptedStep(intent *rollbackIntent) error {
 	step := intent.step
@@ -342,11 +342,11 @@ func (s *Store) rollBackBlocks(intent *rollbackIntent) error {
 		// it goes first: a filter header must never outlive its block.
 		//
 		// Each published tip comes down before its row is deleted, so
-		// a reader on another goroutine never finds a published tip
-		// the store no longer holds. If the delete then fails, the
-		// published tip sits below a row that's still durable, which
-		// is safe: the retained step deletes the row on resume, and
-		// no command runs before that resume.
+		// at no instant does a published tip name a row the store
+		// lacks. If the delete then fails, the published tip sits
+		// below a row that's still durable, which is safe: the
+		// retained step deletes the row on resume, and no command
+		// runs before that resume.
 		if height <= filterHeight {
 			s.host.RewindFilterTip(parentHeight, *parent)
 
