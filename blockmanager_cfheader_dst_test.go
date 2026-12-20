@@ -430,16 +430,25 @@ func TestCFHeaderMutationErrors(t *testing.T) {
 					test.wantHeight,
 					durableHeight,
 				)
+				// A rollback lowers the published tip before
+				// it deletes, so a delete that fails leaves the
+				// tip below a header that's still durable,
+				// until the retained rollback resumes. Any
+				// other failure leaves the two equal.
 				tips := bm.tipFeed.Snapshot()
 				cachedHeight := tips.FilterHeight
 				cachedHash := tips.FilterHash
+				wantCached := durableHeight
+				if test.rollbackFault == 1 {
+					wantCached = durableHeight - 1
+				}
 				require.Equal(
 					t,
-					durableHeight,
+					wantCached,
 					cachedHeight,
 				)
 				header, err := blocks.FetchHeaderByHeight(
-					durableHeight,
+					cachedHeight,
 				)
 				require.NoError(t, err)
 				require.Equal(
