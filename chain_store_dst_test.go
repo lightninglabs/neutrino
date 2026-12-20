@@ -17,6 +17,7 @@ import (
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino/banman"
 	"github.com/lightninglabs/neutrino/blockntfns"
+	"github.com/lightninglabs/neutrino/chainstore"
 	"github.com/lightninglabs/neutrino/headerfs"
 	querysyncwm "github.com/lightninglabs/neutrino/querysync/workmanager"
 	"github.com/lightninglabs/neutrino/sqldb"
@@ -172,6 +173,16 @@ func (s *chainDSTBlocks) WriteHeaders(headers ...headerfs.BlockHeader) error {
 
 // RollbackLastBlock applies a pending rollback fault.
 func (s *chainDSTBlocks) RollbackLastBlock() (*headerfs.BlockStamp, error) {
+	_, height, err := s.BlockHeaderStore.ChainTip()
+	if err != nil {
+		return nil, err
+	}
+	s.run.checkUnpublished(
+		"block", height, func(tips chainstore.Tips) uint32 {
+			return tips.BlockHeight
+		},
+	)
+
 	s.run.delay()
 
 	mode := s.take(true)
@@ -261,6 +272,16 @@ func (s *chainDSTFilters) WriteHeaders(
 func (s *chainDSTFilters) RollbackLastBlock(
 	newTip *chainhash.Hash) (*headerfs.BlockStamp, error) {
 
+	_, height, err := s.FilterHeaderStore.ChainTip()
+	if err != nil {
+		return nil, err
+	}
+	s.run.checkUnpublished(
+		"filter", height, func(tips chainstore.Tips) uint32 {
+			return tips.FilterHeight
+		},
+	)
+
 	s.run.delay()
 
 	mode := s.take(true)
@@ -322,6 +343,9 @@ type chainDSTRun struct {
 	faults   int
 	requests int
 	probes   int
+
+	// violations records deletes of rows that were still published.
+	violations []string
 }
 
 // delay consumes the configured virtual latency of one store operation.
@@ -338,6 +362,30 @@ func (d *chainDSTRun) faulted(what string) {
 
 	d.faults++
 	d.trace = append(d.trace, "fault:"+what)
+}
+
+// checkUnpublished records a violation if a row at height is about to be
+// deleted while the published tip that published picks out still names it. A
+// reader on another goroutine could otherwise snapshot the tip feed and then
+// fail to find that tip in the store. The check runs on the store owner's
+// goroutine, so it records the violation for the next oracle check to report.
+func (d *chainDSTRun) checkUnpublished(store string, height uint32,
+	published func(chainstore.Tips) uint32) {
+
+	if d.bm == nil {
+		return
+	}
+	tip := published(d.bm.tipFeed.Snapshot())
+	if tip < height {
+		return
+	}
+
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+
+	d.violations = append(d.violations, fmt.Sprintf("%s header %d "+
+		"deleted while the published %s tip is %d", store, height,
+		store, tip))
 }
 
 // chainDSTFilterHeader derives the oracle's filter header for a block.
@@ -715,6 +763,14 @@ func (d *chainDSTRun) check(event string) {
 		d.fail(event, "the chain store mailbox refused %d commands, "+
 			"dropping the headers they carried", n)
 	}
+	d.mtx.Lock()
+	violations := d.violations
+	d.mtx.Unlock()
+	if len(violations) > 0 {
+		d.fail(event, "published tip ran ahead of the store: %s",
+			strings.Join(violations, "; "))
+	}
+
 	blockHash := d.checkBlocks(event)
 	d.checkFilters(event, blockHash)
 	d.checkNotifications(event)
