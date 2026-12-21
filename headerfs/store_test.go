@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -1214,4 +1216,128 @@ func constructFilterHdr(filterHeaderHex string,
 	}
 
 	return fH, nil
+}
+
+// TestBlockLocatorDoesNotDeadlockWithWaitingWriter deterministically verifies
+// that blockLocatorFromHash does not recursively acquire h.mtx.RLock() while
+// the caller already holds h.mtx.RLock() and a writer is queued on h.mtx.Lock.
+func TestBlockLocatorDoesNotDeadlockWithWaitingWriter(t *testing.T) {
+	cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+	require.NoError(t, err)
+	defer cleanUp()
+
+	headers := createTestBlockHeaderChain(20)
+	require.NoError(t, bhs.WriteHeaders(headers...))
+	tipHash := headers[len(headers)-1].BlockHash()
+
+	// Simulate LatestBlockLocator / BlockLocatorFromHash holding RLock.
+	bhs.mtx.RLock()
+
+	// Park a writer on Lock(). Once TryRLock() returns false, the writer is
+	// guaranteed to be queued on the RWMutex, so any recursive RLock() by
+	// this goroutine would deadlock immediately.
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		bhs.mtx.Lock()
+		bhs.mtx.Unlock()
+	}()
+
+	for bhs.mtx.TryRLock() {
+		bhs.mtx.RUnlock()
+		runtime.Gosched()
+	}
+
+	// Run blockLocatorFromHash while holding RLock with the writer waiting.
+	locator, err := bhs.blockLocatorFromHash(&tipHash)
+	bhs.mtx.RUnlock()
+
+	require.NoError(t, err)
+	require.NotEmpty(t, locator)
+	require.Equal(t, tipHash, *locator[0])
+
+	select {
+	case <-writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer failed to acquire lock after locator completed")
+	}
+}
+
+// TestBlockLocatorConcurrentWrites stresses LatestBlockLocator and
+// BlockLocatorFromHash concurrently with WriteHeaders to ensure no deadlock or
+// data race occurs when header commits interleave with locator construction.
+func TestBlockLocatorConcurrentWrites(t *testing.T) {
+	cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+	require.NoError(t, err)
+	defer cleanUp()
+
+	headers := createTestBlockHeaderChain(100)
+	require.NoError(t, bhs.WriteHeaders(headers[:20]...))
+	baseHash := headers[19].BlockHash()
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 3)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := bhs.LatestBlockLocator(); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := bhs.BlockLocatorFromHash(
+				&baseHash,
+			); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	// Write remaining headers in small batches to trigger frequent Lock()
+	// acquisitions while readers continuously build locators.
+	for i := 20; i < len(headers); i += 2 {
+		if err := bhs.WriteHeaders(headers[i : i+2]...); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("WriteHeaders failed at %d: %v", i, err)
+		}
+	}
+
+	close(stop)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for concurrent locator readers")
+	}
+
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
 }

@@ -605,6 +605,8 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 // step backwards, then keep doubling the distance until genesis after we get
 // 10 locators.
 //
+// NOTE: Callers must hold h.mtx.RLock() (or h.mtx.Lock()).
+//
 // TODO(roasbeef): make into single transaction.
 func (h *blockHeaderStore) blockLocatorFromHash(hash *chainhash.Hash) (
 	blockchain.BlockLocator, error) {
@@ -635,7 +637,10 @@ func (h *blockHeaderStore) blockLocatorFromHash(hash *chainhash.Hash) (
 			height -= decrement
 		}
 
-		blockHeader, err := h.FetchHeaderByHeight(height)
+		// Call the unlocked readHeader helper since the caller already
+		// holds h.mtx; recursively taking RLock via FetchHeaderByHeight
+		// deadlocks when a writer is waiting on h.mtx.Lock().
+		blockHeader, err := h.readHeader(height)
 		if err != nil {
 			return locator, err
 		}
