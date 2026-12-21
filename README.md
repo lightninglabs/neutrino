@@ -27,6 +27,45 @@ own document: [docs/headersync-architecture.md](docs/headersync-architecture.md)
 [docs/chainstore-architecture.md](docs/chainstore-architecture.md), and
 [docs/filtersync-architecture.md](docs/filtersync-architecture.md).
 
+## Building from source
+Neutrino is a Go library, so there is no binary to install: applications
+import it with `go get github.com/lightninglabs/neutrino`. To build and test
+the library itself, you need:
+
+* Go at the version listed in the `go` directive of [go.mod](go.mod). With
+  Go 1.21 or newer and the default `GOTOOLCHAIN=auto`, the `go` command
+  downloads that version for you.
+* `make` and `git`.
+* Docker, only for `make lint` and `make unit-postgres`.
+
+```shell
+git clone https://github.com/lightninglabs/neutrino.git
+cd neutrino
+make build
+```
+
+`make build` compiles every package in the module (it runs
+`go build -v github.com/lightninglabs/neutrino/...`).
+
+### Running the tests
+```shell
+make unit
+```
+
+Some tests start real `btcd` nodes through `rpctest`, so `make unit` first
+installs `btcd` from the version pinned in [tools/go.mod](tools/go.mod) into
+`$GOPATH/bin`. Make sure that directory is on your `PATH`, otherwise those
+tests fail to start their nodes. Other targets:
+
+* `make unit-race` runs the tests with the race detector.
+* `make unit-postgres` runs the tests against a PostgreSQL database started
+  in Docker instead of SQLite.
+* `make fmt` formats the code and `make lint` runs `golangci-lint` in a
+  Docker container.
+
+To run a single package or test, use `go test` directly, for example
+`go test -run TestVerifyBlockFilter .`.
+
 ## Usage
 The client is instantiated as an object using `NewChainService` and then
 started. Upon start, the client sets up its database and other relevant files
