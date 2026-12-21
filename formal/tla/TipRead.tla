@@ -125,6 +125,15 @@ define
     \* filter header ready at one instant of the call.
     BestBlockSound == sound
 
+    \* A lower block can be ready too. Select the highest height common
+    \* to both published tips, even when publication trails storage.
+    BestPublishedHeight == Best[1] = Min(pubB[1], pubF[1])
+
+    \* Once initialized, the actor binds filters to existing blocks and
+    \* rewinds filters first. Check both views at every intermediate step.
+    DurableTipOrder == ft <= bt
+    PublishedTipOrder == pubF[1] <= pubB[1]
+
     \* NoError: no BestBlock call, and no read its caller makes, fails.
     NoError == ~err
 
@@ -415,6 +424,15 @@ PublishedDurable ==
 BestBlockSound == sound
 
 
+
+BestPublishedHeight == Best[1] = Min(pubB[1], pubF[1])
+
+
+
+DurableTipOrder == ft <= bt
+PublishedTipOrder == pubF[1] <= pubB[1]
+
+
 NoError == ~err
 
 
@@ -502,7 +520,7 @@ Settle == /\ pc["actor"] = "Settle"
                                 /\ pc' = [pc EXCEPT !["actor"] = "SettleDel"]
                                 /\ step' = step
                 ELSE /\ Assert(bt + 1 = step[1], 
-                               "Failure of assertion at line 199, column 9.")
+                               "Failure of assertion at line 208, column 9.")
                      /\ pc' = [pc EXCEPT !["actor"] = "SettleDone"]
                      /\ UNCHANGED << pubB, pubF, step >>
           /\ UNCHANGED << bt, ft, blk, flt, target, reorged, ops, faults, 

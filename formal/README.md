@@ -313,6 +313,14 @@ Properties:
   narrows that window to the reader's own delay, it doesn't close it.
 - `BestBlockSound`: every stamp `BestBlock` returns had its header and filter
   header ready, and bound to the same block, at one instant during the call.
+- `BestPublishedHeight` checks that `Best` selects the lower of the two
+  published heights. Returning genesis would satisfy `BestBlockSound` even
+  when a higher block is ready. Published tips can trail durable storage
+  during rollback, so the check uses the heights visible to readers.
+- `DurableTipOrder` and `PublishedTipOrder` check that the filter tip stays at
+  or below the block tip in storage and in the feed, respectively. These
+  checks cover the running actor from an ordered initial state. Header
+  import and startup reconciliation are outside this model.
 - `NoError`: no `BestBlock` call fails, and neither does a read its caller
   makes. Only the store-read design can fail, so `TipReadFixed` doesn't
   check it; it's the property `TipReadMaster` breaks.
