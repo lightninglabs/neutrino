@@ -1,7 +1,6 @@
 package neutrino
 
 import (
-	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino/chainstore"
 	"github.com/lightninglabs/neutrino/headerfs"
@@ -46,8 +45,12 @@ func (h *chainStoreHost) PublishedFilterHeight() uint32 {
 
 // PublishFilterTip makes the block at height the visible filter tip, and wakes
 // anything waiting on it.
-func (h *chainStoreHost) PublishFilterTip(height uint32, hash chainhash.Hash) {
-	h.manager.tipFeed.SetFilterTip(height, hash)
+func (h *chainStoreHost) PublishFilterTip(height uint32,
+	header wire.BlockHeader) {
+
+	h.manager.tipFeed.SetFilterTip(
+		height, header.BlockHash(), header.Timestamp,
+	)
 }
 
 // PublishFilterHeaders makes the last of headers, which start at startHeight,
@@ -63,7 +66,7 @@ func (h *chainStoreHost) PublishFilterHeaders(headers []wire.BlockHeader,
 	// the height changed, as opposed to the notifications below, which
 	// report each new header.
 	lastHeight := startHeight + uint32(len(headers)) - 1
-	h.PublishFilterTip(lastHeight, headers[len(headers)-1].BlockHash())
+	h.PublishFilterTip(lastHeight, headers[len(headers)-1])
 
 	for i, header := range headers {
 		height := startHeight + uint32(i)
@@ -77,8 +80,12 @@ func (h *chainStoreHost) PublishFilterHeaders(headers []wire.BlockHeader,
 
 // RewindFilterTip lowers the visible filter tip only if a rollback crossed it.
 // Durable filter headers that were never published must stay unpublished.
-func (h *chainStoreHost) RewindFilterTip(height uint32, hash chainhash.Hash) {
-	h.manager.tipFeed.RewindFilterTip(height, hash)
+func (h *chainStoreHost) RewindFilterTip(height uint32,
+	header wire.BlockHeader) {
+
+	h.manager.tipFeed.RewindFilterTip(
+		height, header.BlockHash(), header.Timestamp,
+	)
 }
 
 // BlockConnected queues a connected notification.

@@ -84,6 +84,10 @@ func testChainServiceCancellation(t *testing.T, kind string, shutdown bool) {
 		}()
 		return errChan
 	}}
+	// BestBlock reads the published tips, so both sit at the block.
+	bm := &blockManager{}
+	bm.tipFeed.SetBlockTip(1, hash, header.Timestamp)
+	bm.tipFeed.SetFilterTip(1, hash, header.Timestamp)
 	cs := &ChainService{
 		quit: quit, BlockHeaders: blocks, RegFilterHeaders: filters,
 		FilterDB: cancellationFilterDB{}, workManager: dispatch,
@@ -91,6 +95,7 @@ func testChainServiceCancellation(t *testing.T, kind string, shutdown bool) {
 		FilterCache: lru.NewCache[FilterCacheKey, *CacheableFilter](
 			1024,
 		),
+		blockManager: bm,
 	}
 	result := make(chan error, 1)
 	go func() {

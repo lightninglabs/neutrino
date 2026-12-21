@@ -656,7 +656,7 @@ func TestChainStoreFilterRollbackLostAckAndReadback(t *testing.T) {
 
 		// Start with the filter watermark published at the tip.
 		host := &chainStoreHost{manager: bm}
-		host.PublishFilterTip(3, fixture.honest[3].BlockHash())
+		host.PublishFilterTip(3, *fixture.honest[3])
 		fault := &chainStoreFilterRollbackFault{
 			FilterHeaderStore: filters,
 			applied:           true,
@@ -671,13 +671,25 @@ func TestChainStoreFilterRollbackLostAckAndReadback(t *testing.T) {
 		}
 		reply, err := backend.Rollback(request)
 		require.ErrorIs(t, err, errDSTWrite)
-		require.ErrorIs(t, err, errCFHeaderRead)
 		require.False(t, reply.BlockTipValid)
 
-		// Nothing is published while the outcome is unknown.
+		// The block store is untouched and no disconnect is sent
+		// while the outcome is unknown. The published filter tip
+		// already came down, before the delete, so it doesn't name
+		// a filter header the store may no longer hold.
 		_, height, err := blocks.ChainTip()
 		require.NoError(t, err)
 		require.Equal(t, uint32(3), height)
+		require.Equal(
+			t, uint32(2), bm.tipFeed.Snapshot().FilterHeight,
+		)
+		synctest.Wait()
+		require.Empty(t, events)
+
+		// The lost readback surfaces when the next command settles
+		// the retained step, and the step stays retained.
+		_, err = backend.Snapshot()
+		require.ErrorIs(t, err, errCFHeaderRead)
 		synctest.Wait()
 		require.Empty(t, events)
 

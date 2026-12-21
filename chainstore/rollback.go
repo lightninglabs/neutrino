@@ -243,6 +243,11 @@ func (s *Store) resumePendingRollback() error {
 //
 // States 2 and 3 end with the parent as the tip, which is when we publish it
 // and send the disconnect.
+//
+// A removal lowers each published tip before it deletes the row, so in states
+// 1 and 2 the published tips can already sit below the durable ones. That's
+// the safe direction: no published tip names a row the store doesn't hold,
+// and the removal that follows brings the two back together.
 func (s *Store) settleInterruptedStep(intent *rollbackIntent) error {
 	step := intent.step
 
@@ -266,14 +271,15 @@ func (s *Store) settleInterruptedStep(intent *rollbackIntent) error {
 			return nil
 		}
 
-		// State 2: the filter store is already below the block. The
-		// published filter tip has to come down first, so that nothing
-		// reads a filter tip above the store.
+		// State 2: the filter store is already below the block. Both
+		// published tips have to come down before the block goes, so
+		// that nothing reads a published tip above the store.
 		filterHeader, err := blocks.FetchHeaderByHeight(filterHeight)
 		if err != nil {
 			return err
 		}
-		s.host.RewindFilterTip(filterHeight, filterHeader.BlockHash())
+		s.host.RewindFilterTip(filterHeight, *filterHeader)
+		s.host.PublishBlockTip(step.height-1, step.parent)
 
 		if _, err := blocks.RollbackLastBlock(); err != nil {
 			return err
@@ -334,21 +340,30 @@ func (s *Store) rollBackBlocks(intent *rollbackIntent) error {
 		// The filter tip can lag the block tip, in which case there's
 		// no filter header to remove at this height. When there is,
 		// it goes first: a filter header must never outlive its block.
+		//
+		// Each published tip comes down before its row is deleted, so
+		// at no instant does a published tip name a row the store
+		// lacks. If the delete then fails, the published tip sits
+		// below a row that's still durable, which is safe: the
+		// retained step deletes the row on resume, and no command
+		// runs before that resume.
 		if height <= filterHeight {
+			s.host.RewindFilterTip(parentHeight, *parent)
+
 			stamp, err := filters.RollbackLastBlock(&parentHash)
 			if err != nil {
-				return errors.Join(err, s.refreshFilterTip())
+				return err
 			}
 
 			filterHeight = uint32(stamp.Height)
-			s.host.RewindFilterTip(filterHeight, parentHash)
 		}
+
+		s.host.PublishBlockTip(parentHeight, *parent)
 
 		if _, err := blocks.RollbackLastBlock(); err != nil {
 			return err
 		}
 
-		s.host.PublishBlockTip(parentHeight, *parent)
 		s.host.BlockDisconnected(*header, height, *parent)
 		intent.step = nil
 
@@ -389,23 +404,6 @@ func (s *Store) writeReplacement(intent *rollbackIntent, resume bool) error {
 
 	last := remaining[len(remaining)-1]
 	s.host.PublishBlockTip(last.Height, *last.BlockHeader)
-
-	return nil
-}
-
-// refreshFilterTip lowers the published filter tip to the durable one, after a
-// filter rollback whose outcome is unknown.
-func (s *Store) refreshFilterTip() error {
-	_, height, err := s.host.FilterHeaders().ChainTip()
-	if err != nil {
-		return err
-	}
-
-	header, err := s.host.BlockHeaders().FetchHeaderByHeight(height)
-	if err != nil {
-		return err
-	}
-	s.host.RewindFilterTip(height, header.BlockHash())
 
 	return nil
 }
