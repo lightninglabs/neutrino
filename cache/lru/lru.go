@@ -146,13 +146,12 @@ func (c *Cache[K, V]) Put(key K, value V) (bool, error) {
 
 	// Update the internal list inside a lock.
 	c.mtx.Lock()
+	defer c.mtx.Unlock()
 
 	// If the element already exists, remove it and decrease cache's size.
 	if ok {
 		es, err := el.Value.value.Size()
 		if err != nil {
-			c.mtx.Unlock()
-
 			return false, fmt.Errorf("couldn't determine size of "+
 				"existing cache value %v", err)
 		}
@@ -171,9 +170,6 @@ func (c *Cache[K, V]) Put(key K, value V) (bool, error) {
 	// We have made enough space in the cache, so just insert it.
 	el = c.ll.PushFront(entry[K, V]{key: key, value: value})
 	c.size += vs
-
-	// Release the lock.
-	c.mtx.Unlock()
 
 	// Update the cache.
 	c.cache.Store(key, el)
